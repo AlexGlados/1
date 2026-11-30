@@ -168,7 +168,7 @@
     const base = 'https://docs.google.com/spreadsheets/d/' + spreadsheetId;
     const index = await getText(base + '/htmlview?gid=' + entryGid);
     const sheet = selectWeek(index, requestedDay, entryGid);
-    const csv = await getText(base + '/gviz/tq?gid=' + sheet.gid + '&headers=0&tqx=out:csv');
+    const csv = await getText(base + '/gviz/tq?gid=' + sheet.gid + '&headers=1&tqx=out:csv');
     return {...hourAssignments(csv, requestedDay, hour), sheet: sheet.title};
   }
 
