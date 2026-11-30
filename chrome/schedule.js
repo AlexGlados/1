@@ -82,12 +82,14 @@
   const fullName = /^\p{L}[\p{L}\p{M}]*(?:[-']\p{L}[\p{L}\p{M}]*)*(?: \p{L}[\p{L}\p{M}]*(?:[-']\p{L}[\p{L}\p{M}]*)*){1,2}$/u;
   const requiredColumns = ['день', 'час', 'итого'];
   const nonPersonalColumns = new Set([...requiredColumns, 'старший', 'веб', '']);
+  const totalWithSenior = /^итого ?\(с старшим\)$/u;
   function hourAssignments(csv, requestedDay, hour) {
     const [header, ...rows] = csvRows(csv);
     const headings = (header ?? []).map(value => clean(value).toLocaleLowerCase('ru'));
+    const columns = headings.map(heading => totalWithSenior.test(heading) ? 'итого' : heading);
     const [dayColumn, hourColumn, totalColumn] = requiredColumns.map(name => {
-      const index = headings.indexOf(name);
-      return index === headings.lastIndexOf(name) ? index : -1;
+      const index = columns.indexOf(name);
+      return index === columns.lastIndexOf(name) ? index : -1;
     });
     if ([dayColumn, hourColumn, totalColumn].includes(-1)) {
       throw scheduleError('schedule_roster', 'Не распознаны столбцы недельного листа');
@@ -104,7 +106,7 @@
     const assignments = new Map();
     const directory = new Map();
     for (let i = 0; i < row.length; i++) {
-      if (nonPersonalColumns.has(headings[i])) continue;
+      if (nonPersonalColumns.has(columns[i])) continue;
       if (!fullName.test(clean(header[i]))) {
         throw scheduleError('schedule_roster', 'Не распознано имя в заголовке персонального столбца');
       }
@@ -120,7 +122,10 @@
       }
       assignments.set(key, header[i]);
     }
-    if (!/^\d+$/.test(row[totalColumn]) || Number(row[totalColumn]) !== assignments.size) {
+    const total = Number(row[totalColumn]);
+    const countsSenior = total === assignments.size + 1 && totalWithSenior.test(headings[totalColumn]) &&
+      headings.some((heading, index) => heading === 'старший' && row[index]);
+    if (!/^\d+$/.test(row[totalColumn]) || (total !== assignments.size && !countsSenior)) {
       throw scheduleError('schedule_roster', 'Число назначений расходится с итогом в строке');
     }
     return {names: [...assignments.values()], directory: [...directory.values()]};

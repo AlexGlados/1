@@ -142,6 +142,35 @@ test('optional role columns can be absent, unlabelled, or moved without affectin
   }
 });
 
+test('totals labelled with the senior role accept its separate count without adding the senior to the roster', async () => {
+  for (const total of ['Итого(с старшим)', 'Итого (с старшим)']) {
+    const columns = header.replace('Итого', total);
+    const S = schedule({ body: [columns,
+      'пятница,16:00,Фёдор Орлов,2,Другой Куратор,Иван Петров',
+      'пятница,17:00,Фёдор Орлов,1,Другой Куратор,',
+      'пятница,18:00,Иван Петров,1,Другой Куратор,Иван Петров'
+    ].join('\n') });
+    assert.deepEqual(Array.from((await S.read(DATE, 16)).names), [CURATOR]);
+    assert.deepEqual(Array.from((await S.read(DATE, 17)).names), []);
+    assert.deepEqual(Array.from((await S.read(DATE, 18)).names), [CURATOR]);
+    assert.deepEqual(Array.from((await S.read(DATE, 16)).directory), [CURATOR]);
+  }
+});
+
+test('totals with the senior role reject extra assignments and duplicate total headers', async () => {
+  const columns = header.replace('Итого', 'Итого (с старшим)');
+  const cases = [
+    [columns, 'пятница,16:00,Фёдор Орлов,3,Другой Куратор,Иван Петров', /расходится с итогом/u],
+    [columns, 'пятница,16:00,,2,Другой Куратор,Иван Петров', /расходится с итогом/u],
+    [header, 'пятница,16:00,Фёдор Орлов,2,,Иван Петров', /расходится с итогом/u],
+    [columns + ',Итого', 'пятница,16:00,Фёдор Орлов,2,,Иван Петров,1', /Не распознаны столбцы/u]
+  ];
+  for (const [head, row, message] of cases) {
+    const S = schedule({ body: head + '\n' + row });
+    await assert.rejects(S.read(DATE, 16), error => S.errorCode(error) === 'schedule_roster' && message.test(error.message));
+  }
+});
+
 test('normalized duplicate personal headers reject the hour even if only one is filled', async () => {
   for (const [total, marked] of [[2, 'Орлов Федор'], [1, '']]) {
     const S = schedule({ body: 'День,Час,Старший,Итого,Веб,Фёдор Орлов,Орлов Федор\n' +
