@@ -172,27 +172,31 @@
     return ownHandles.size === 1 && ownHandles.has(handle);
   }
 
-  function isOwnAssignment(value) {
-    const name = comparable(value).replace(curatorPrefix, '');
-    if (/^(?:нет|не назначен[а]?|не указан[а]?|[—–-])$/u.test(name)) return false;
-    if (!curatorName) return undefined;
-    const handle = /^@user_(\d+)$/u.exec(name)?.[1];
-    if (handle) return ownHandles.size === 1 ? isKnownOwnHandle(handle) : undefined;
-    if (curatorIdentity.matches(name, curatorName)) return true;
-    if (!/^[\p{L}\p{M}'’\-]+(?:\s+[\p{L}\p{M}'’\-]+){1,2}$/u.test(name)) return undefined;
+  function readAssignment(value) {
+    const name = compact(value).replace(curatorPrefix, '');
+    const normalized = comparable(name);
+    if (/^(?:нет|не назначен[а]?|не указан[а]?|[—–-])$/u.test(normalized)) return { assignedToSelf: false, assignee: null };
+    if (!curatorName) return {};
+    const handle = /^@user_(\d+)$/u.exec(normalized)?.[1];
+    if (handle) return ownHandles.size === 1 ? { assignedToSelf: isKnownOwnHandle(handle) } : {};
+    if (curatorIdentity.matches(name, curatorName)) return { assignedToSelf: true };
+    if (!/^[\p{L}\p{M}'’\-]+(?:\s+[\p{L}\p{M}'’\-]+){1,2}$/u.test(name)) return {};
     const parts = curatorIdentity.key(name).split(' ');
     const ownParts = curatorIdentity.key(curatorName).split(' ');
     // An extra name component could be a patronymic.
-    return ownParts.every(part => parts.includes(part)) ? undefined : false;
+    return ownParts.every(part => parts.includes(part)) ? {} : { assignedToSelf: false, assignee: name };
   }
 
   // Read an explicitly labelled metadata field, never infer ownership from the
   // selected account, a message author, or a line of message/preview text.
   function assignmentField(root, label) {
     const evidence = new Set();
+    const assignees = new Map();
     const omitted = new Set();
     function record(value, field) {
-      evidence.add(isOwnAssignment(value));
+      const { assignedToSelf, assignee } = readAssignment(value);
+      evidence.add(assignedToSelf);
+      if (assignee !== undefined) assignees.set(assignee === null ? null : curatorIdentity.key(assignee), assignee);
       if (field !== root && !/[$★☆]/u.test(textOf(field))) omitted.add(field);
     }
     for (const field of [root, ...root.querySelectorAll(ownerSelector)]) {
@@ -229,7 +233,9 @@
       }
       clean = compact(nodes.join(' '));
     }
-    return { clean, assignedToSelf: evidence.size === 1 ? [...evidence][0] : undefined };
+    const assignedToSelf = evidence.size === 1 ? evidence.values().next().value : undefined;
+    const assignee = assignedToSelf === false && assignees.size === 1 ? assignees.values().next().value : undefined;
+    return { clean, assignedToSelf, assignee };
   }
 
   function titleElement(row, label, course) {
@@ -319,7 +325,8 @@
       const unread = isBold(style) && /^(?:italic|oblique)\b/u.test(style.fontStyle);
       const stamp = rowStamp(row, activity, now);
       rows.set(key, { key, rowId, fallbackKey, label, activity, ...stamp, signal: idAttribute(row, 'data-last-message-id'),
-        assignedToSelf: assignment.assignedToSelf, unread, pinned, selected: selectedState(element, row), course, element, rowElement: row,
+        assignedToSelf: assignment.assignedToSelf, assignee: assignment.assignee,
+        unread, pinned, selected: selectedState(element, row), course, element, rowElement: row,
         position: domPosition(row, 'aria-posinset') });
     }
 
@@ -673,8 +680,9 @@
     const latestStudent = messages.findLast((message) => message.kind === 'student') ?? null;
     const header = identity.closest?.('header, [role="banner"]');
     const metadata = header && root.contains(header) && !header.contains(composer) ? header : identity;
-    const { assignedToSelf } = assignmentField(metadata, textOf(metadata));
-    return { id, course, studentName: latestStudent?.author ?? null, latestStudent, messages, historyComplete, moreExpected, loadMore, assignedToSelf };
+    const { assignedToSelf, assignee } = assignmentField(metadata, textOf(metadata));
+    return { id, course, studentName: latestStudent?.author ?? null, latestStudent, messages,
+      historyComplete, moreExpected, loadMore, assignedToSelf, assignee };
   }
 
   globalThis.ShkolkovoDom = { getRows, getListRoot, getVirtualList, getListLayout, getConnectionBadge, getRowActivity,

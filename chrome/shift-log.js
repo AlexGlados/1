@@ -310,6 +310,7 @@
       if (now < next || typeof log.nextOnDuty !== 'boolean') break;
       if (!log.nextOnDuty) {
         const remaining = remainingHours(finish(s, next, 'schedule', undefined, now), next + HOUR);
+        engine.clearArchive(scan, next);
         if (remaining) logs.review = { ...remaining, id: crypto.randomUUID() };
       } else {
         markDuty(log, next, now);
@@ -359,12 +360,16 @@
     const local = globalThis.ShkolkovoTime.local();
     const utc = at => new Date(at).toISOString();
     const entered = at => `${local.label(at)} (${utc(at)})`;
+    const reasons = {
+      schedule: 'по расписанию', curator_changed: 'смена куратора', tab_closed: 'закрыта вкладка проверки',
+      window_closed: 'закрыто окно с вкладкой проверки', browser_restarted: 'закрытие браузера'
+    };
     const lines = [
       `Школково — журнал смены · Chrome ${version}`,
       `Начало журнала: ${entered(report.openedAt)}`,
       Number.isFinite(report.firstDutyPeriod) ? `Первый подтверждённый час: ${entered(report.firstDutyPeriod)}` : '',
       `Окончание: ${entered(report.endedAt)}`,
-      `Причина: ${report.reason === 'schedule' ? 'по расписанию' : report.reason === 'curator_changed' ? 'смена куратора' : 'вручную'}`,
+      `Причина: ${reasons[report.reason] ?? 'вручную'}`,
       `Проверено чатов: ${report.checked} · Уведомлений о чатах: ${report.notified}`,
       `Пропущено старых событий при переполнении журнала: ${report.omitted}`,
       '',

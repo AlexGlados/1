@@ -12,10 +12,16 @@
 <body>
   <header class="brand"><div class="wrap"><img src="icon.png" width="24" height="24" alt="">Школково <span>Вкладка старшего</span></div></header>
   <main class="wrap">
-    <div class="heading"><h1>Занятые чаты</h1><span id="monitor-state" class="monitor-state" role="status">Загрузка…</span></div>
+    <div class="heading"><h1>Чаты смены</h1><span id="monitor-state" class="monitor-state" role="status">Загрузка…</span></div>
     <div class="meta"><span id="time-zone"></span><span id="activity-hour"></span><span id="occupied-count"></span><span id="period"></span></div>
     <p id="schedule-status" role="status" hidden></p>
     <p id="feedback" role="status" hidden></p>
+    <section id="free-chats" aria-labelledby="free-heading">
+      <h2 id="free-heading" tabindex="-1">Свободные чаты <span id="free-count" class="count">0</span></h2>
+      <p id="free-empty">Свободных чатов пока нет.</p>
+      <ul id="free-list" hidden></ul>
+    </section>
+    <h2 class="occupied-heading">Занятые чаты</h2>
     <div id="groups"></div>
     <p id="empty" hidden></p>
   </main>

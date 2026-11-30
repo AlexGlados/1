@@ -10,6 +10,7 @@
   // Moscow's whole-hour offset aligns its :00 boundaries with UTC epoch hours.
   const hourStart = now => Math.floor(now / hour) * hour;
   const activeInHour = (row, start) => Number.isFinite(row.activityAt) && row.activityAt >= start && row.activityAt < start + hour;
+  const waitMinutesAt = (row, now) => Number.isFinite(row.waitingSince) ? Math.max(0, Math.floor((now - row.waitingSince) / minute)) : null;
 
   function shiftGroups(occupied, now) {
     const groups = new Map();
@@ -19,9 +20,8 @@
       if (!row.curator || !activeInHour(row, start)) continue;
       const key = nameKey(row.curator);
       if (!groups.has(key)) groups.set(key, { title: row.curator, rows: [] });
-      const waiting = Number.isFinite(row.waitingSince);
-      const waitMinutes = waiting ? Math.max(0, Math.floor((now - row.waitingSince) / minute)) : null;
-      if (waiting) refreshAt = Math.min(refreshAt, row.waitingSince + (waitMinutes + 1) * minute);
+      const waitMinutes = waitMinutesAt(row, now);
+      if (waitMinutes !== null) refreshAt = Math.min(refreshAt, row.waitingSince + (waitMinutes + 1) * minute);
       groups.get(key).rows.push({ ...row, waitMinutes });
     }
     const sorted = Array.from(groups.values()).sort((a, b) => collator.compare(a.title, b.title));
@@ -89,6 +89,14 @@
     if (!Number.isFinite(minutes)) return '—';
     return (minutes >= 60 ? Math.floor(minutes / 60) + ' ч ' : '') + minutes % 60 + ' мин';
   }
+  function renderFree(row) {
+    const item = node('li');
+    const detail = row.waitMinutes === null ? 'Передача смены' : 'Ждёт ' + formatWait(row.waitMinutes);
+    item.append(actionButton(row.id, 'open', row.title, '', 'chat', row.available === false),
+      node('span', detail, 'duration'),
+      actionButton(row.id, 'archive', 'В архив', 'Убрать чат «' + row.title + '» в архив', 'action', !row.version));
+    return item;
+  }
   function renderGroup(group, now, canManage, local) {
     const section = node('section');
     const heading = node('h2', group.title);
@@ -129,6 +137,7 @@
   }
 
   const feed = el('feedback');
+  const freeList = el('free-list');
   const inFlight = new Set();
   let navigating = false;
   let lastSnapshot;
@@ -141,8 +150,10 @@
     const local = clock.local();
     const zoneLabel = local.zoneLabel(now);
     const { groups, refreshAt, start } = shiftGroups(status.occupied || [], now);
+    const free = (status.free || []).map(({ waitMs, ...row }) => ({ ...row, waitMinutes: waitMinutesAt(row, now) }));
     const activityHour = local.range(start, start + hour);
-    const nextLocalCheck = Math.floor(now / minute) * minute + minute;
+    const nextLocalCheck = free.reduce((next, row) => row.waitMinutes === null ? next :
+      Math.min(next, row.waitingSince + (row.waitMinutes + 1) * minute), Math.floor(now / minute) * minute + minute);
     timer = setTimeout(() => {
       const current = clock.local();
       if (current.zone !== local.zone) void refresh();
@@ -158,7 +169,7 @@
       if (schedulePeriod) scheduleStatus += ' · Состав на ' + schedulePeriod;
       if (retryAt) scheduleStatus += ' · Повтор в ' + retryAt;
     }
-    const signature = JSON.stringify([groups, start, local.zone, zoneLabel, local.date(now), activityHour,
+    const signature = JSON.stringify([free, groups, start, local.zone, zoneLabel, local.date(now), activityHour,
       active, mode, period, result, scheduleStatus, loading, curatorRequired]);
     if (signature === previous) return;
     previous = signature;
@@ -182,9 +193,18 @@
         : 'Запусти мониторинг через меню расширения.');
     if (!active && groups.length === 0) feed.hidden = true;
     const focused = document.activeElement?.dataset;
+    const focusedInFree = freeList.contains(document.activeElement);
     buttons.clear();
+    el('free-count').textContent = free.length;
+    el('free-empty').hidden = free.length > 0;
+    freeList.hidden = free.length === 0;
+    freeList.replaceChildren(...free.map(renderFree));
     el('groups').replaceChildren(...groups.map(group => renderGroup(group, now, canManage, local)));
-    if (focused?.chat) buttons.get(buttonKey(focused.chat, focused.action))?.focus({ preventScroll: true });
+    if (focused?.chat) {
+      const next = buttons.get(buttonKey(focused.chat, focused.action)) ||
+        (focusedInFree ? freeList.querySelector('[data-action="archive"]:enabled') || el('free-heading') : null);
+      next?.focus({ preventScroll: true });
+    }
   }
 
   const extension = globalThis.browser ?? globalThis.chrome;
@@ -203,15 +223,17 @@
     if (lastSnapshot) draw(lastSnapshot);
     void refresh();
   });
-  el('groups').addEventListener('click', async event => {
+  document.querySelector('main').addEventListener('click', async event => {
     const button = event.target.closest('button[data-chat]');
     if (!button || button.disabled) return;
     const { chat: id, action } = button.dataset;
     if (inFlight.has(id) || (action === 'open' && navigating)) return;
-    const row = lastSnapshot?.occupied?.find(chat => chat.id === id);
-    if (!row || !activeInHour(row, hourStart(Date.now()))) return;
-    const message = { type: 'shift:' + action, id };
-    if (action !== 'open') {
+    const inFree = freeList.contains(button);
+    const row = (inFree ? lastSnapshot?.free : lastSnapshot?.occupied)?.find(chat => chat.id === id);
+    if (!row || (!inFree && !activeInHour(row, hourStart(Date.now())))) return;
+    const message = { type: action === 'archive' ? 'shift:dismiss-free' : 'shift:' + action, id };
+    if (action === 'archive') message.version = row.version;
+    if (action === 'mute' || action === 'unbind') {
       message.expectedCurator = row.curator;
       message.expectedPeriod = row.bindingPeriod;
     }

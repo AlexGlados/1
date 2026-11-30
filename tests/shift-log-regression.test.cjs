@@ -142,6 +142,18 @@ test('references follow buffered events within a report and rotate at a shift bo
   assert.doesNotMatch(exportText, /123__456__789|private-episode-id|chrome-internal-notice|Иван Петров/u);
 });
 
+test('a confirmed shift boundary clears its archive and keeps entries made after the boundary', () => {
+  const { s, log, setRoster } = fixture();
+  s.scan.dismissedFree.previous = { archivedAt: stamp(0, 10) };
+  s.scan.dismissedFree.later = { archivedAt: stamp(1, 5) };
+  s.scan.chats.probe = { id: 'probe', archiveId: 'previous' };
+  setRoster(hour(1), []);
+  log.observe(s, stamp(1, 10), true);
+  assert.deepEqual(Object.keys(s.scan.dismissedFree), ['later']);
+  assert.equal(s.scan.chats.probe, undefined);
+  assert.equal(s.shiftLogs.pending[0].reason, 'schedule');
+});
+
 test('repeated timestamp diagnostics coalesce and ordinary overflow preserves connection and delivery', () => {
   const { s, log } = fixture();
   const keys = { chatId: 'id:123__456__789', episode: 'private-episode-id', noticeId: 'native-reference', kind: 'free' };

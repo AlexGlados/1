@@ -26,14 +26,16 @@ const logSettingsUrl = chrome.runtime.getURL('log-settings.html');
 const updateGuideUrl = 'https://github.com/AlexGlados/1/tree/chrome#обновить-расширение';
 const timeLabel = value => clock.local().label(value);
 const token = state => String(state.scan.generation);
-const monitoring = state => state.scan.enabled && Boolean(state.scan.curatorName);
+const monitoring = state => state.scan.enabled && Number.isSafeInteger(state.tab) && Boolean(state.scan.curatorName);
+const shiftStarted = state => state.scan.enabled || Number.isFinite(state.scan.startedAt) ||
+  Boolean(state.shiftLogs?.active || state.shiftLogs?.review);
 const curatorRequiredMessage = 'Введи имя и фамилию куратора в меню расширения.';
 const commandTimeout = { 'monitor:read': 28_000, 'monitor:open': 17_000 };
 const blankConnection = () => ({ status: 'unknown', episode: '', since: 0, alerted: false, onlineSeen: false });
 function blank() {
   return { scan: E.fresh(), tab: null, lastWatchTab: null, boot: null, ownedTab: true, doc: null, ready: false, capturedHandoff: null,
     coverage: null, connection: blankConnection(), syncAt: 0, curatorSyncAt: null,
-    tabBlock: null, startupBlock: '', lastRecoveryAt: null, pageIssue: '', pageCheckAt: 0, journalRosterRetry: null,
+    tabBlock: null, startupBlock: '', pageIssue: '', pageCheckAt: 0, journalRosterRetry: null,
     outbox: {}, routes: {}, checked: 0, notified: 0, error: '', result: '' };
 }
 
@@ -50,7 +52,10 @@ async function readCuratorFile() {
 }
 function useCurator(s, name) {
   if (s.scan.curatorName === name) return;
-  if (!identity.matches(s.scan.curatorName, name)) shiftLog.finish(s, Date.now(), 'curator_changed');
+  if (!identity.matches(s.scan.curatorName, name)) {
+    shiftLog.finish(s, Date.now(), 'curator_changed');
+    E.clearArchive(s.scan);
+  }
   s.scan.curatorName = name;
   if (!s.scan.enabled) return;
   s.scan.generation++;
@@ -76,16 +81,16 @@ function tx(fn, rollback) {
       snapshot = JSON.stringify(db);
     }
     try {
+      let previousShift;
+      if (db.boot !== bootId || db.ownedTab !== true || (db.scan.enabled && !Number.isSafeInteger(db.tab))) {
+        // A stored tab belongs to its original browser session. Only ui:start can attach a new one.
+        if (shiftStarted(db)) previousShift = finishShift(db, db.boot !== bootId ? 'browser_restarted' : 'tab_closed');
+        else Object.assign(db, { tab: null, lastWatchTab: null, doc: null, ready: false, boot: bootId, ownedTab: true });
+      }
       if (!Object.hasOwn(db.scan, 'startupCutoff')) {
         if (monitoring(db)) E.prepareStartup(db.scan, Date.now());
         else db.scan.startupCutoff = null;
         db.coverage = null;
-      }
-      if (db.boot !== bootId || db.ownedTab !== true) {
-        // Older versions could use the operator's tab. Tab IDs also expire when Chrome restarts.
-        Object.assign(db, { tab: null, lastWatchTab: null, doc: null, ready: false,
-          connection: blankConnection(), boot: bootId, ownedTab: true, routes: {}, tabBlock: null,
-          startupBlock: '', lastRecoveryAt: null, pageIssue: '', pageCheckAt: 0 });
       }
       const fileName = await curatorFile;
       if (fileName) useCurator(db, fileName);
@@ -100,6 +105,7 @@ function tx(fn, rollback) {
         await chrome.storage.local.set({ [KEY]: db });
         snapshot = next;
       }
+      if (previousShift) void clearNotifications(previousShift.notices);
       return value;
     } catch (error) {
       db = JSON.parse(snapshot);
@@ -118,29 +124,41 @@ function pause(s, reason) {
   Object.assign(s, { tab: null, doc: null, ready: false, syncAt: 0, curatorSyncAt: null,
     connection: blankConnection(), error: '', tabBlock: null, startupBlock: '', pageIssue: '', pageCheckAt: 0 });
 }
-function loseMonitorTab(s, reason) {
+function finishShift(s, reason) {
   const now = Date.now();
-  if (reason === 'window_closed' || (Number.isFinite(s.lastRecoveryAt) && now - s.lastRecoveryAt < MIN)) {
-    pause(s, reason === 'window_closed' ? reason : 'tab_closed_again');
-    s.result = 'Вкладка проверки закрылась. Запусти мониторинг, чтобы продолжить.';
-  } else {
-    shiftLog.record(s, now, 'monitor_tab_recovering', { reason });
-    Object.assign(s, { tab: null, doc: null, ready: false, tabBlock: null, startupBlock: '', pageIssue: '', pageCheckAt: 0,
-      connection: blankConnection(), lastRecoveryAt: now, syncAt: now + 2.5 * MIN, curatorSyncAt: now + 15_000 });
-  }
-  s.lastWatchTab = null;
+  const old = s.tab;
+  const notices = [...new Set([...Object.keys(s.routes), ...Object.keys(s.outbox)])];
+  for (const id of Object.keys(s.outbox)) removeNotice(s, id, 'shift_finished', now);
+  const count = E.finish(s.scan);
+  shiftLog.finish(s, now, reason, { clearedBindings: count });
+  const scan = s.scan;
+  const lastWatchTab = reason === 'manual' ? s.lastWatchTab : null;
+  const prefix = reason === 'manual' ? '' : reason === 'browser_restarted' ? 'Chrome был закрыт. ' : 'Вкладка проверки закрылась. ';
+  const message = prefix + 'Смена завершена. Сброшено привязок — ' + count;
+  Object.assign(s, blank(), { scan, boot: bootId, lastWatchTab, result: message });
+  return { old, notices, message, generation: scan.generation, curatorName: scan.curatorName };
 }
 
-async function monitorTab(s, onCreate) {
+function clearNotifications(ids) {
+  return Promise.allSettled(ids.map(id => chrome.notifications.clear(id)));
+}
+
+async function findMonitorTab(id) {
+  try {
+    return await chrome.tabs.get(id) ?? null;
+  } catch {
+    // Confirm that the browser no longer lists the tab before ending its shift.
+    const tabs = await chrome.tabs.query({});
+    return tabs.find(tab => tab.id === id) ?? null;
+  }
+}
+
+async function monitorTab(s, tab, onCreate) {
   if (Number.isSafeInteger(s.tab)) return s.tab;
-  let tab;
-  if (s.boot === bootId && Number.isSafeInteger(s.lastWatchTab)) {
-    tab = await chrome.tabs.get(s.lastWatchTab).catch(() => null);
-    if (tab) {
-      const address = tab.pendingUrl || tab.url;
-      const onMonitorPage = address ? onChat(address) : (await send(tab.id, { type: 'monitor:ping' }).catch(() => null))?.ok;
-      if (!onMonitorPage) tab = null;
-    }
+  if (tab) {
+    const address = tab.pendingUrl || tab.url;
+    const onMonitorPage = address ? onChat(address) : (await send(tab.id, { type: 'monitor:ping' }).catch(() => null))?.ok;
+    if (!onMonitorPage) tab = null;
   }
   if (!tab) {
     tab = await chrome.tabs.create({ url: chatUrl, active: false });
@@ -154,6 +172,41 @@ async function monitorTab(s, onCreate) {
     if (route.boot === bootId) route.tab = tab.id;
   }
   return tab.id;
+}
+async function startMonitoring() {
+  for (;;) {
+    let createdTab;
+    const answer = await tx(async s => {
+      if (!s.scan.curatorName) return { ok: false, error: curatorRequiredMessage };
+      const savedTab = s.tab ?? s.lastWatchTab;
+      const previousTab = Number.isSafeInteger(savedTab) ? await findMonitorTab(savedTab) : null;
+      if (Number.isSafeInteger(savedTab) && !previousTab) {
+        if (shiftStarted(s)) return { ended: finishShift(s, 'tab_closed') };
+        s.lastWatchTab = null;
+      }
+      const tab = await monitorTab(s, previousTab, id => { createdTab = id; });
+      if (!s.scan.enabled) {
+        const now = Date.now();
+        E.start(s.scan, now);
+        shiftLog.start(s, now);
+        for (const notice of Object.values(s.outbox)) notice.session = token(s);
+        Object.assign(s, { syncAt: now + 2.5 * MIN, result: '', error: '', coverage: null });
+      }
+      s.curatorSyncAt = Date.now() + 15_000;
+      return { ok: true, tab, session: token(s), generation: s.scan.generation, curatorName: s.scan.curatorName };
+    }, () => createdTab === undefined ? undefined : removeCreatedMonitorTab(createdTab));
+    if (answer.ended) {
+      // Ending the previous shift commits independently of starting the next one.
+      kick();
+      void clearNotifications(answer.ended.notices);
+      continue;
+    }
+    if (answer.ok) {
+      kick();
+      await syncCurator(answer);
+    }
+    return answer;
+  }
 }
 function removeCreatedMonitorTab(id) {
   return chrome.tabs.remove(id).catch(() => {});
@@ -648,10 +701,6 @@ async function plan() {
       await planLogExport(s, now, actions, rollbacks);
       return actions;
     }
-    if (!Number.isSafeInteger(s.tab)) {
-      await monitorTab(s, id => rollbacks.push(() => removeCreatedMonitorTab(id)));
-      return [async () => kick()];
-    }
     const ref = { tab: s.tab, session: token(s), doc: s.doc };
     if (runningRead && !current(s, runningRead)) runningRead = null;
     if (runningProbe && !current(s, runningProbe)) runningProbe = null;
@@ -850,7 +899,7 @@ async function readJournalHour(request) {
 
 async function checkMonitorPage(ref) {
   try {
-    const tab = await chrome.tabs.get(ref.tab).catch(() => null);
+    const tab = await findMonitorTab(ref.tab);
     let issue;
     if (!tab) issue = 'missing';
     else if (tab.discarded) issue = 'discarded';
@@ -858,15 +907,17 @@ async function checkMonitorPage(ref) {
     else if (tab.status === 'loading') issue = 'loading';
     else if ((tab.pendingUrl || tab.url) && !onChat(tab.pendingUrl || tab.url)) issue = 'page';
     else issue = (await send(ref.tab, { type: 'monitor:ping' }).catch(() => null))?.ok ? '' : 'page';
-    await tx(s => {
+    const ended = await tx(s => {
       if (!current(s, ref)) return;
+      if (issue === 'missing') return finishShift(s, 'tab_closed');
       s.pageIssue = issue;
-      if (issue === 'page' || issue === 'missing') {
+      if (issue === 'page') {
         Object.assign(s, { doc: null, ready: false, tabBlock: null, startupBlock: '', connection: blankConnection() });
       } else if (!issue && !s.doc) {
         s.curatorSyncAt ??= Date.now();
       }
     });
+    if (ended) await clearNotifications(ended.notices);
   } finally {
     if (runningPageCheck === ref) runningPageCheck = null;
     kick();
@@ -1226,20 +1277,23 @@ function waiting(c, now) {
   const since = E.waitingSince(c, now);
   return { waitingSince: since, waitMs: since === null ? null : Math.max(0, now - since) };
 }
+function freeChats(s, chats, now) {
+  return chats.filter(c => E.isFree(c, now)).map(c => ({
+    id: c.id, title: c.title, version: E.freeVersion(c), ...waiting(c, now),
+    available: Number.isSafeInteger(s.tab ?? s.lastWatchTab) && c.visible === true
+  })).sort((a, b) => (a.waitingSince ?? Infinity) - (b.waitingSince ?? Infinity) || a.title.localeCompare(b.title, 'ru'));
+}
 async function details(tabId) {
   const data = await tx(s => {
     const now = Date.now();
-    const chats = Object.values(s.scan.chats);
+    const chats = Object.values(s.scan.chats).filter(c => !E.isArchived(c));
     const checkable = chats.filter(c => E.isCheckableChat(c, now));
     const uncertain = checkable.filter(c => c.status === 'Не определено');
     const failedChat = uncertain.filter(c => c.reason).sort((a, b) => b.at - a.at)[0];
-    const free = chats.filter(c => E.isFree(c, now)).map(c => ({
-      id: c.id, title: c.title, version: E.freeVersion(c), ...waiting(c, now)
-    })).sort((a, b) => (a.waitingSince ?? Infinity) - (b.waitingSince ?? Infinity) || a.title.localeCompare(b.title, 'ru'));
-    return { ...summary(s), canStart: Boolean(s.scan.curatorName), supportsFreeDismissal: true, rulesVersion: 9,
+    return { ...summary(s), canStart: Boolean(s.scan.curatorName), supportsFreeDismissal: true, rulesVersion: 10,
       attached: Number.isSafeInteger(s.lastWatchTab),
       here: monitoring(s) && tabId === s.tab, ready: monitoring(s) && s.ready, pinnedInstant: s.scan.pinnedImmediate !== false,
-      scanComplete: s.coverage?.complete ?? null, scanStatus: coverageLabel(s), free,
+      scanComplete: s.coverage?.complete ?? null, scanStatus: coverageLabel(s), free: freeChats(s, chats, now),
       bindings: chats.filter(c => c.binding).length,
       checked: s.checked || 0, notified: s.notified || 0,
       pending: checkable.filter(c => c.pending).length, uncertain: uncertain.length,
@@ -1264,17 +1318,22 @@ async function showShift() {
   return { ok: true };
 }
 function occupiedActivity(c) {
-  const stamps = [c.lastParticipantAt, c.lastStudentAt, c.lastReplyAt, c.binding.replyAt].filter(Number.isFinite);
+  const stamps = [c.lastParticipantAt, c.lastStudentAt, c.lastReplyAt, c.binding.replyAt, c.binding.assignedAt].filter(Number.isFinite);
   return stamps.length ? Math.max(...stamps) : null;
 }
 async function shiftMessage(m) {
   if (m.type === 'shift:open') return openShiftChat(m.id);
+  if (m.type === 'shift:dismiss-free') return dismissFree(m.id, m.version);
   if (m.type === 'shift:status') {
-    const result = await tx(s => ({ ...summary(s), occupied: Object.values(s.scan.chats).filter(c => c.binding).map(c => ({
-      id: c.id, title: c.title, curator: c.binding.curator, bindingPeriod: c.binding.period, activityAt: occupiedActivity(c),
-      lastStudentAt: c.lastStudentAt ?? null, lastCuratorAt: c.lastReplyAt ?? c.binding.replyAt ?? null,
-      ...waiting(c, Date.now()), muted: !!c.muted, available: Boolean(s.scan.curatorName && E.navigation(s.scan, c.id))
-    })) }));
+    const result = await tx(s => {
+      const now = Date.now();
+      const chats = Object.values(s.scan.chats).filter(c => !E.isArchived(c));
+      return { ...summary(s), free: freeChats(s, chats, now), occupied: chats.filter(c => c.binding).map(c => ({
+        id: c.id, title: c.title, curator: c.binding.curator, bindingPeriod: c.binding.period, activityAt: occupiedActivity(c),
+        lastStudentAt: c.lastStudentAt ?? null, lastCuratorAt: c.lastReplyAt ?? null,
+        ...waiting(c, now), muted: !!c.muted, available: Boolean(s.scan.curatorName && E.navigation(s.scan, c.id))
+      })) };
+    });
     kick();
     return result;
   }
@@ -1296,10 +1355,12 @@ async function shiftMessage(m) {
   return result;
 }
 async function dismissFree(id, version) {
+  if (typeof id !== 'string' || typeof version !== 'string') return { ok: false };
   const removed = await tx(s => {
     const now = Date.now();
     const wasTransfer = Object.hasOwn(s.scan.chats, id) && s.scan.chats[id].transferAt != null;
     if (!E.dismissFree(s.scan, id, version, now)) return null;
+    shiftLog.diagnostic(s, now, 'chat_archived', { chatId: id }, {});
     const lastTransfer = wasTransfer && handoverCount(s.scan, now) === 0;
     const matches = item => item.id === id || (lastTransfer && item.kind === 'handover');
     const noticeIds = new Set();
@@ -1317,7 +1378,7 @@ async function dismissFree(id, version) {
   });
   if (!removed) return { ok: false, error: 'Чат уже изменился. Обнови список.' };
   kick();
-  await Promise.allSettled(removed.map(id => chrome.notifications.clear(id)));
+  await clearNotifications(removed);
   return { ok: true };
 }
 async function popupMessage(m) {
@@ -1364,10 +1425,7 @@ async function popupMessage(m) {
     kick();
     return result;
   }
-  if (m.type === 'ui:dismiss-free') {
-    if (typeof m.id !== 'string' || typeof m.version !== 'string') return { ok: false };
-    return dismissFree(m.id, m.version);
-  }
+  if (m.type === 'ui:dismiss-free') return dismissFree(m.id, m.version);
   if (m.type === 'ui:settings') {
     if ((m.mode !== undefined && m.mode !== 'normal' && m.mode !== 'senior') ||
         (m.pinnedInstant !== undefined && typeof m.pinnedInstant !== 'boolean')) return { ok: false };
@@ -1381,45 +1439,16 @@ async function popupMessage(m) {
     kick();
     return { ok: true };
   }
-  if (m.type === 'ui:start') {
-    let createdTab;
-    const answer = await tx(async s => {
-      if (!s.scan.curatorName) return { ok: false, error: curatorRequiredMessage };
-      const tab = await monitorTab(s, id => { createdTab = id; });
-      if (!s.scan.enabled) {
-        const now = Date.now();
-        E.start(s.scan, now);
-        shiftLog.start(s, now);
-        for (const notice of Object.values(s.outbox)) notice.session = token(s);
-        Object.assign(s, { syncAt: Date.now() + 2.5 * MIN, result: '', error: '', lastRecoveryAt: null, coverage: null });
-      }
-      s.curatorSyncAt = Date.now() + 15_000;
-      return { ok: true, tab, session: token(s), generation: s.scan.generation, curatorName: s.scan.curatorName };
-    }, () => createdTab === undefined ? undefined : removeCreatedMonitorTab(createdTab));
-    if (!answer.ok) return answer;
-    kick();
-    // A newly created content document will also request the session with monitor:hello.
-    await syncCurator(answer);
-    return answer;
-  }
+  if (m.type === 'ui:start') return startMonitoring();
   if (m.type === 'ui:stop' || m.type === 'ui:finish') {
     const answer = await tx(s => {
+      if (m.type === 'ui:finish') return finishShift(s, 'manual');
       const old = s.tab;
-      const curatorName = s.scan.curatorName;
-      const notices = m.type === 'ui:finish' ? [...Object.keys(s.routes), ...Object.keys(s.outbox)] : [];
-      if (m.type === 'ui:finish') {
-        const now = Date.now();
-        for (const id of Object.keys(s.outbox)) removeNotice(s, id, 'shift_finished', now);
-        const count = E.finish(s.scan);
-        shiftLog.finish(s, now, 'manual', { clearedBindings: count });
-        const scan = s.scan;
-        const lastWatchTab = s.lastWatchTab;
-        Object.assign(s, blank(), { scan, boot: bootId, lastWatchTab, result: 'Смена завершена. Удалено привязок — ' + count });
-      } else pause(s, 'manual');
-      return { old, notices, message: s.result, generation: s.scan.generation, curatorName };
+      pause(s, 'manual');
+      return { old, notices: [], message: s.result, generation: s.scan.generation, curatorName: s.scan.curatorName };
     });
     await plan();
-    await Promise.allSettled(answer.notices.map(id => chrome.notifications.clear(id)));
+    await clearNotifications(answer.notices);
     if (Number.isInteger(answer.old)) await send(answer.old, { type: 'monitor:set', session: null, generation: answer.generation,
       curatorName: answer.curatorName }).catch(() => {});
     return { ok: true, message: answer.message };
@@ -1466,10 +1495,17 @@ chrome.downloads.onChanged.addListener(change => {
   }).then(ready => { if (ready) kick(); }, failed);
 });
 chrome.tabs.onRemoved.addListener((id, info) => {
-  void tx(s => {
-    if (s.tab === id) loseMonitorTab(s, info?.isWindowClosing ? 'window_closed' : 'tab_closed');
-    else if (s.lastWatchTab === id) s.lastWatchTab = null;
-  }).then(kick, failed);
+  const closeTarget = () => tx(s => {
+    if (s.tab !== id && s.lastWatchTab !== id) return null;
+    if (shiftStarted(s)) return finishShift(s, info?.isWindowClosing ? 'window_closed' : 'tab_closed');
+    s.lastWatchTab = null;
+    return null;
+  });
+  void closeTarget().catch(closeTarget).then(ended => {
+    if (!ended) return;
+    kick();
+    void clearNotifications(ended.notices);
+  }, failed);
 });
 chrome.tabs.onUpdated.addListener((id, change) => {
   if (!change.status && !change.url && change.frozen === undefined && change.discarded === undefined) return;

@@ -72,8 +72,8 @@ function drawFreeList(local, free = []) {
       button.className = 'dismiss-free';
       button.dataset.chatId = row.id;
       button.textContent = '×';
-      button.title = 'Убрать из списка свободных';
-      button.setAttribute('aria-label', 'Убрать чат «' + row.title + '» из списка свободных');
+      button.title = 'Убрать в архив до конца смены';
+      button.setAttribute('aria-label', 'Убрать чат «' + row.title + '» в архив');
       button.setAttribute('aria-disabled', String(changing));
       button.addEventListener('click', () => {
         if (changing || !state?.free?.some(chat => chat.id === row.id && chat.version === row.version)) return;
@@ -96,7 +96,7 @@ function draw(s) {
   el('update-version').textContent = s?.update?.version ? 'Доступна версия ' + s.update.version : '';
   const local = clock.local();
   message('time-zone', 'Часовой пояс · ' + local.zoneLabel(Date.now()));
-  const currentWorker = s?.rulesVersion === 9;
+  const currentWorker = s?.rulesVersion === 10;
   const curatorRequired = currentWorker && s.curatorRequired === true;
   const canStart = s?.canStart ?? s?.attached;
   const status = !hasExtension ? 'Открой это меню через кнопку расширения в Chrome.'
@@ -161,7 +161,7 @@ async function command(type, fields = {}) {
   try {
     const r = await runtime.sendMessage({ type, tabId, ...fields });
     const success = type === 'ui:test' ? 'Тестовое уведомление отправлено.'
-      : type === 'ui:dismiss-free' ? 'Чат убран из списка.' : '';
+      : type === 'ui:dismiss-free' ? 'Чат убран в архив.' : '';
     message(feedback, r?.ok ? r.message || success
       : r?.error || 'Не удалось выполнить действие.');
     if (settingCurator && r?.ok) {

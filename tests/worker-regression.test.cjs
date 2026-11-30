@@ -71,7 +71,12 @@ function fixture() {
         if (!tabs.has(id)) throw new Error('tab missing');
         return { ...tabs.get(id) };
       },
+      query: async () => Array.from(tabs.values(), tab => ({ ...tab })),
       create: async options => {
+        if (controls.failCreate) {
+          controls.failCreate = false;
+          throw new Error('tab creation failed');
+        }
         const tab = { id: nextTab++, windowId: 1, status: 'loading', autoDiscardable: true, ...options };
         tabs.set(tab.id, tab);
         created.push(tab.id);
@@ -104,7 +109,8 @@ function fixture() {
         await controls.beforeNotification?.();
         notifications[id] = detail;
         return id;
-      }
+      },
+      clear: async id => delete notifications[id]
     },
     downloads: {
       onChanged: event(),
@@ -151,13 +157,23 @@ function fixture() {
     state, controls, reads, notifications, created, removed, saved: () => values[MONITOR_KEY],
     advance: delta => { now += delta; },
     plan: () => vm.runInContext('plan()', context),
-    popup: type => dispatch({ url: ORIGIN + 'popup.html' }, { type }),
+    popup: (type, fields) => dispatch({ url: ORIGIN + 'popup.html' }, { type, ...fields }),
+    shift: (type, fields) => dispatch({ url: ORIGIN + 'shift.html' }, { type, ...fields }),
+    closeTab(id = 1, { emit = true, isWindowClosing = false } = {}) {
+      tabs.delete(id);
+      if (emit) chrome.tabs.onRemoved.emit(id, { isWindowClosing });
+    },
+    startBrowser() {
+      delete session['shkolkovo.browserSession'];
+      chrome.runtime.onStartup.emit();
+    },
     diagnostic(chatId, label) {
       return vm.runInContext(
         'tx(s => shiftLog.diagnostic(s, Date.now(), "chat_check_failed", { chatId: ' + JSON.stringify(chatId) +
         ' }, { reason: ' + JSON.stringify(label) + ' }))', context);
     },
     rows: rows => fromContent('monitor:rows', { rows }),
+    panelChanged: fields => fromContent('monitor:panel-change', fields),
     report: fields => fromContent('monitor:coverage', fields),
     startupBlock: reason => fromContent('monitor:startup-block', { reason }),
     wake: fields => fromContent('monitor:wake', fields),
@@ -198,6 +214,227 @@ const freeRow = (at, signal) => ({
 const student = (id, at) => ({ id, at, role: 'student', author: 'Fixture' });
 const freeHistory = (id, ...messages) => ({ id, identity: '1__2__3', ready: true, startReached: true, complete: true, messages });
 const logged = (f, event) => f.saved().shiftLogs.active.events.filter(entry => entry.event === event).map(entry => entry.details);
+
+async function confirmFreeChat(f, first = student('first', START), row = freeRow(first.at, first.id)) {
+  f.controls.read = ({ id }) => freeHistory(id, first);
+  await f.rows([row]);
+  await f.plan();
+  await settle();
+  const shift = await f.shift('shift:status');
+  assert.equal(shift.free[0].id, FREE_CHAT_ID);
+  return shift.free[0];
+}
+
+test('a free chat can be archived from the shift view and stays hidden across new activity and reload', async () => {
+  const f = fixture();
+  const first = student('first', START + 30_000);
+  f.advance(30_000);
+  const initial = { ...freeRow(START, first.id), precision: 'minute', pinned: true };
+  const free = await confirmFreeChat(f, first, initial);
+  assert.equal((await f.popup('ui:status')).free[0].version, free.version);
+  assert.equal((await f.shift('shift:dismiss-free', { id: free.id, version: 'stale' })).ok, false);
+  await f.plan();
+  await settle();
+  assert.equal(Object.keys(f.notifications).length, 1);
+  assert.equal((await f.shift('shift:dismiss-free', { id: free.id, version: free.version })).ok, true);
+  assert.equal(f.saved().scan.chats[FREE_CHAT_ID], undefined);
+  assert.ok(f.saved().scan.dismissedFree[FREE_CHAT_ID]);
+  assert.equal(Object.keys(f.notifications).length, 0);
+  assert.equal(Object.keys(f.saved().outbox).length, 0);
+
+  // The list keeps the original minute while the message identifier advances.
+  f.advance(1000);
+  const next = student('second', first.at + 1000);
+  f.controls.read = ({ id }) => freeHistory(id, first, next);
+  await f.rows([{ ...initial, signal: next.id }]);
+  assert.equal((await f.popup('ui:status')).pending, 0);
+  await f.plan();
+  await settle();
+  assert.equal(f.saved().scan.dismissedFree[FREE_CHAT_ID].key, 'id:second');
+  assert.equal(f.saved().scan.chats[FREE_CHAT_ID], undefined);
+
+  await f.reload();
+  f.advance(24 * MINUTE);
+  const colleague = { id: 'colleague', at: next.at + 23 * MINUTE, role: 'staff', author: 'Пётр Иванов' };
+  const latest = student('third', next.at + 24 * MINUTE);
+  f.controls.read = ({ id }) => freeHistory(id, first, next, colleague, latest);
+  await f.rows([{ ...freeRow(latest.at, latest.id), pinned: true }]);
+  await f.plan();
+  await settle();
+  const shift = await f.shift('shift:status');
+  assert.equal(shift.free.length, 0);
+  assert.equal(shift.occupied.length, 0);
+  assert.equal((await f.popup('ui:status')).pending, 0);
+  assert.ok(f.saved().scan.dismissedFree[FREE_CHAT_ID]);
+  assert.equal(Object.keys(f.notifications).length, 0);
+});
+
+test('my new reply restores an archived pinned chat even though I am absent from the roster', async () => {
+  const f = fixture();
+  f.state.scan.roster = ['Пётр Иванов'];
+  f.state.scan.directory = ['Пётр Иванов'];
+  const first = student('first', START);
+  const free = await confirmFreeChat(f, first, { ...freeRow(first.at, first.id), pinned: true });
+  assert.equal((await f.popup('ui:dismiss-free', { id: free.id, version: free.version })).ok, true);
+
+  // An earlier own reply cannot reopen the archive on later student activity.
+  f.advance(1000);
+  const earlier = { id: 'old-mine', at: START - 5000, role: 'own', author: 'Иван Петров' };
+  const ignored = student('ignored-while-archived', START + 1000);
+  f.controls.read = ({ id }) => freeHistory(id, earlier, first, ignored);
+  await f.rows([{ ...freeRow(ignored.at, ignored.id), pinned: true }]);
+  await f.plan();
+  await settle();
+  assert.ok(f.saved().scan.dismissedFree[FREE_CHAT_ID]);
+
+  f.advance(2000);
+  const mine = { id: 'mine', at: START + 2000, role: 'own', author: 'Иван Петров' };
+  const latest = student('after-own-reply', START + 3000);
+  f.controls.read = ({ id }) => freeHistory(id, earlier, first, ignored, mine, latest);
+  await f.rows([{ ...freeRow(latest.at, latest.id), pinned: true }]);
+  await f.plan();
+  await settle();
+  const restored = f.saved().scan.chats[FREE_CHAT_ID];
+  assert.equal(f.saved().scan.dismissedFree[FREE_CHAT_ID], undefined);
+  assert.equal(restored.binding.curator, 'Иван Петров');
+  assert.equal(restored.binding.selfOwned, true);
+  assert.equal((await f.shift('shift:status')).occupied[0].id, FREE_CHAT_ID);
+  assert.equal((await f.shift('shift:status')).free.length, 0);
+  assert.deepEqual(Object.values(f.saved().outbox).map(item => item.key), ['id:after-own-reply']);
+  await f.plan();
+  await settle();
+  assert.equal(Object.keys(f.notifications).length, 1);
+});
+
+test('an explicit assignment to me restores an archived chat without a new message', async () => {
+  const f = fixture();
+  f.state.scan.roster = ['Пётр Иванов'];
+  f.state.scan.directory = ['Пётр Иванов'];
+  const first = student('first', START);
+  const row = freeRow(first.at, first.id);
+  const free = await confirmFreeChat(f, first, row);
+  await f.shift('shift:dismiss-free', { id: free.id, version: free.version });
+
+  f.advance(1000);
+  f.controls.read = ({ id }) => ({ ...freeHistory(id, first), assignedToSelf: true });
+  await f.rows([{ ...row, assignedToSelf: true }]);
+  await f.plan();
+  await settle();
+  assert.equal(f.saved().scan.dismissedFree[FREE_CHAT_ID], undefined);
+  const [occupied] = (await f.shift('shift:status')).occupied;
+  assert.equal(occupied.curator, 'Иван Петров');
+  assert.equal(occupied.lastStudentAt, START);
+  assert.equal(occupied.lastCuratorAt, null);
+  assert.equal(occupied.activityAt, START + 1000);
+  const { binding } = f.saved().scan.chats[FREE_CHAT_ID];
+  assert.equal(binding.assignedAt, START + 1000);
+  assert.equal(binding.replyAt, null);
+  assert.equal(Object.keys(f.notifications).length, 0);
+});
+
+test('reassignment without a reply removes my binding and cancels its queued reminder', async () => {
+  const f = fixture();
+  f.state.scan.mode = 'senior';
+  const first = student('first', START);
+  const row = freeRow(first.at, first.id);
+  const free = await confirmFreeChat(f, first, row);
+  assert.equal((await f.shift('shift:dismiss-free', { id: free.id, version: free.version })).ok, true);
+
+  f.advance(1000);
+  f.controls.read = ({ id }) => ({ ...freeHistory(id, first), assignedToSelf: true });
+  await f.rows([{ ...row, assignedToSelf: true }]);
+  await f.plan();
+  await settle();
+  assert.equal((await f.shift('shift:status')).occupied[0].curator, 'Иван Петров');
+
+  f.advance(6 * MINUTE - 1000);
+  f.controls.beforeNotification = () => { throw new Error('notification failed'); };
+  await f.plan();
+  await settle();
+  const [reminder] = Object.values(f.saved().outbox);
+  assert.equal(reminder.curator, 'Иван Петров');
+  assert.equal(reminder.phase, 'reminder');
+
+  f.advance(1000);
+  delete f.controls.beforeNotification;
+  f.controls.read = ({ id }) => ({ ...freeHistory(id, first), assignedToSelf: false });
+  await f.rows([{ ...row, assignedToSelf: false }]);
+  await f.plan();
+  await settle();
+  assert.equal((await f.shift('shift:status')).occupied.length, 0);
+  assert.ok(logged(f, 'notification_cancelled').some(entry => entry.reason === 'curator_changed'));
+  assert.deepEqual(Object.keys(f.saved().outbox), []);
+  f.advance(MINUTE);
+  await f.plan();
+  await settle();
+  assert.deepEqual(Object.keys(f.notifications), []);
+});
+
+test('a confirmed assignment can restore an archived chat while the new schedule is unavailable', async () => {
+  const f = fixture();
+  f.state.scan.roster = ['Пётр Иванов'];
+  f.state.scan.directory = ['Пётр Иванов'];
+  const first = student('first', START);
+  const row = { ...freeRow(first.at, first.id), unread: false };
+  const free = await confirmFreeChat(f, first, row);
+  await f.shift('shift:dismiss-free', { id: free.id, version: free.version });
+
+  f.advance(38 * MINUTE);
+  f.controls.schedule = async () => { throw new Error('fixture schedule unavailable'); };
+  f.controls.read = ({ id }) => ({ ...freeHistory(id, first), assignedToSelf: true });
+  await f.rows([{ ...row, assignedToSelf: true }]);
+  await f.plan();
+  await settle();
+  await f.plan();
+  await settle();
+  assert.equal(f.saved().scan.roster, null);
+  assert.equal(f.saved().scan.dismissedFree[FREE_CHAT_ID], undefined);
+  assert.equal(f.saved().scan.chats[FREE_CHAT_ID].binding.curator, 'Иван Петров');
+});
+
+test('a personal reply in an already open panel restores an archived chat with an unchanged minute row', async () => {
+  const f = fixture();
+  f.state.scan.roster = ['Пётр Иванов'];
+  const row = { ...freeRow(START, undefined), precision: 'minute' };
+  const first = student('first', START + 1000);
+  f.advance(1000);
+  const free = await confirmFreeChat(f, first, row);
+  await f.shift('shift:dismiss-free', { id: free.id, version: free.version });
+
+  f.advance(1000);
+  const own = { id: 'own-reply', at: START + 2000, role: 'own', author: 'Иван Петров' };
+  f.controls.read = ({ id }) => freeHistory(id, first, own);
+  await f.panelChanged({ id: FREE_CHAT_ID, identity: '1__2__3', at: START, previous: null, signal: 'panel:own-reply', row });
+  await f.plan();
+  await settle();
+  assert.equal(f.saved().scan.dismissedFree[FREE_CHAT_ID], undefined);
+  assert.equal(f.saved().scan.chats[FREE_CHAT_ID].binding.curator, 'Иван Петров');
+});
+
+test('an unread chat with the same fallback name and minute is verified by platform ID', async () => {
+  const f = fixture();
+  const fallback = '2:fixture';
+  const row = { ...freeRow(START, undefined), fallbackKey: fallback, precision: 'minute', position: 2 };
+  f.advance(1000);
+  const first = student('first', START + 1000);
+  const free = await confirmFreeChat(f, first, row);
+  await f.shift('shift:dismiss-free', { id: free.id, version: free.version });
+
+  f.advance(1000);
+  const unrelated = student('unrelated', START + 2000);
+  const unrelatedId = 'id:1__2__6';
+  f.controls.read = ({ id, job }) => {
+    assert.equal(job.archiveReview, true);
+    assert.equal(job.position, row.position);
+    return { ...freeHistory(id, unrelated), identity: '1__2__6' };
+  };
+  await f.rows([{ ...row, id: fallback }]);
+  await f.plan();
+  await settle();
+  assert.equal((await f.shift('shift:status')).free[0].id, unrelatedId);
+  assert.ok(f.saved().scan.dismissedFree[FREE_CHAT_ID]);
+  assert.equal(f.saved().scan.dismissedFree[unrelatedId], undefined);
+});
 
 test('confirmation in the list and history merges late temporary references into the same chat', async () => {
   const f = fixture();
@@ -885,6 +1122,116 @@ test('a failed manual start keeps a previously existing tab', async () => {
   assert.deepEqual(f.created, []);
   assert.deepEqual(f.removed, []);
 });
+
+test('starting Chrome with an active state from the previous browser session waits for the start button', async () => {
+  const f = fixture();
+  f.state.scan.chats[FREE_CHAT_ID] = { id: FREE_CHAT_ID, at: START, binding: { curator: 'Иван Петров' } };
+  f.state.scan.dismissedFree.other = { archivedAt: START };
+  f.startBrowser();
+  await f.plan();
+  await settle();
+
+  const stopped = await f.popup('ui:status');
+  assert.equal(stopped.active, false);
+  assert.equal(f.saved().tab, null);
+  assert.equal(f.saved().lastWatchTab, null);
+  assert.deepEqual(Object.keys(f.saved().scan.chats), []);
+  assert.deepEqual(Object.keys(f.saved().scan.dismissedFree), []);
+  assert.deepEqual(f.created, []);
+  await f.plan();
+  await settle();
+  assert.deepEqual(f.created, []);
+
+  const started = await f.popup('ui:start');
+  assert.equal(started.ok, true);
+  assert.deepEqual(f.created, [2]);
+  assert.equal((await f.popup('ui:status')).active, true);
+  assert.equal(f.saved().tab, 2);
+});
+
+for (const condition of ['active', 'paused', 'missed event']) {
+  test('closing the target ends the ' + condition + ' shift and clears bindings, archive, and alerts', async () => {
+    const f = fixture();
+    const boundId = 'id:1__2__5';
+    f.state.scan.chats[boundId] = { id: boundId, title: 'Bound', at: START, binding: {
+      id: boundId, curator: 'Иван Петров', replyAt: START, period: f.state.scan.period
+    } };
+    f.state.scan.dismissedFree[FREE_CHAT_ID] = { archivedAt: START };
+    f.state.routes.route = { id: boundId, tab: 1, boot: 'fixture-boot' };
+    f.notifications.route = { title: 'Chat' };
+    await f.plan();
+    await settle();
+    assert.ok(f.saved().shiftLogs.active);
+
+    f.closeTab(99);
+    await settle();
+    assert.equal((await f.popup('ui:status')).active, true);
+
+    if (condition === 'paused') {
+      await f.popup('ui:stop');
+      assert.equal(f.saved().lastWatchTab, 1);
+      f.controls.failStorage = true;
+    }
+    f.closeTab(1, { emit: condition !== 'missed event', isWindowClosing: condition === 'paused' });
+    await settle();
+    f.advance(MINUTE);
+    await f.plan();
+    await settle();
+    await f.plan();
+    await settle();
+
+    const saved = f.saved();
+    assert.equal(saved.scan.enabled, false);
+    assert.equal(saved.tab, null);
+    assert.equal(saved.lastWatchTab, null);
+    assert.deepEqual(Object.keys(saved.scan.chats), []);
+    assert.deepEqual(Object.keys(saved.scan.dismissedFree), []);
+    assert.deepEqual(Object.keys(saved.outbox), []);
+    assert.deepEqual(Object.keys(saved.routes), []);
+    assert.deepEqual(Object.keys(f.notifications), []);
+    assert.equal(saved.shiftLogs.active, null);
+    assert.deepEqual(f.created, []);
+    const log = decodeURIComponent(f.controls.lastDownload.url);
+    assert.match(log, condition === 'paused' ? /"reason":"window_closed"/u : /"reason":"tab_closed"/u);
+    assert.match(log, /"clearedBindings":1/u);
+    assert.equal(saved.scan.curatorName, 'Иван Петров');
+  });
+}
+
+for (const failCreate of [false, true]) {
+  test(`manual start closes a paused shift with a missing tab${failCreate ? ' even when the new tab fails to open' : ''}`, async () => {
+    const f = fixture();
+    const boundId = 'id:1__2__5';
+    f.state.scan.chats[boundId] = { id: boundId, title: 'Bound', at: START, binding: {
+      id: boundId, curator: 'Иван Петров', replyAt: START, period: f.state.scan.period
+    } };
+    f.state.scan.dismissedFree[FREE_CHAT_ID] = { archivedAt: START };
+    f.state.routes.route = { id: boundId, tab: 1, boot: 'fixture-boot' };
+    f.notifications.route = { title: 'Chat' };
+    await f.plan();
+    await settle();
+    assert.equal((await f.popup('ui:status')).bindings, 1);
+    assert.equal((await f.popup('ui:stop')).ok, true);
+    f.closeTab(1, { emit: false });
+    f.controls.failCreate = failCreate;
+
+    assert.equal((await f.popup('ui:start')).ok, !failCreate);
+    await f.plan();
+    await settle();
+    assert.equal((await f.popup('ui:status')).bindings, 0);
+    const saved = f.saved();
+    assert.equal(saved.scan.enabled, !failCreate);
+    assert.equal(saved.tab, failCreate ? null : 2);
+    assert.deepEqual(f.created, failCreate ? [] : [2]);
+    assert.deepEqual(Object.keys(saved.scan.dismissedFree), []);
+    assert.deepEqual(Object.keys(saved.outbox), []);
+    assert.deepEqual(Object.keys(saved.routes), []);
+    assert.deepEqual(Object.keys(f.notifications), []);
+    const log = decodeURIComponent(f.controls.lastDownload.url);
+    assert.match(log, /"reason":"tab_closed"/u);
+    assert.match(log, /"clearedBindings":1/u);
+  });
+}
 
 test('a retired duty hour is requested after waking and closes only the journal', async () => {
   const f = fixture();

@@ -7,6 +7,7 @@
   const RECENT_MAX_AGE = 20 * MIN; // Fresh activity for ordinary unbound reads and alerts.
   const STARTUP_MAX_AGE = 45 * MIN;
   const WAIT_MAX_AGE = 12 * HOUR;
+  const ARCHIVE_REVIEW_INTERVAL = 30_000;
   const READ_FAILURE_CODES = new Set([
     'row_unavailable', 'row_range_unavailable', 'row_time_boundary', 'history_unconfirmed', 'panel_changed',
     'read_error', 'tab_no_response'
@@ -43,7 +44,9 @@
   }
 
   function checkMaxAge(c, startupCutoff) {
-    return Number.isFinite(startupCutoff) || c.binding || c.pinnedColleague || c.unread ? WAIT_MAX_AGE : RECENT_MAX_AGE;
+    return Number.isFinite(startupCutoff) || c.binding || c.pinnedColleague || c.unread || c.assignedToSelf ||
+      c.unverifiedAssignment?.assignedToSelf === true || c.assignment?.revoked
+      ? WAIT_MAX_AGE : RECENT_MAX_AGE;
   }
 
   function minActivityAt(c, now, startupCutoff) {
@@ -65,7 +68,7 @@
       roster: null, directory: [], appliedPeriod: null, appliedRosterKey: null, prepared: null, calendarRoster: null,
       prefetchError: '', prefetchRetryAt: 0, scheduleError: '', scheduleRetryAt: 0, scheduleReadAt: null,
       mode: 'normal', pinnedImmediate: true, curatorName: '', startedAt: null, startupCutoff: null, headThrough: null,
-      coveragePending: false, handover: null, chats: {}, dismissedFree: {}, inactiveRows: {}, offDutyReviewQueued: true };
+      coveragePending: false, handover: null, chats: {}, dismissedFree: {}, archiveReviewAfter: {}, inactiveRows: {}, offDutyReviewQueued: true };
   }
 
   function start(s, now) {
@@ -120,7 +123,7 @@
     // Read only recent, confirmed waits affected by the former two-hour rule.
     for (const c of Object.values(s.chats)) {
       if (c.status === 'Ожидает проверки' && !c.activityDirty && !c.binding && !c.pinnedColleague &&
-          c.transferAt == null && c.transferReviewAt == null && !c.dismissedFree && !c.undoAnchor &&
+          c.transferAt == null && c.transferReviewAt == null && !isArchived(c) && !c.undoAnchor &&
           c.waitKey && c.lastReplyKey && Number.isFinite(c.lastReplyAt) && recent(c.lastMessageAt, now) && hasChecked(c)) {
         enqueue(c, now, 'off-duty-review', true, true);
       }
@@ -136,15 +139,16 @@
       if (s.scheduleReadAt === s.prepared?.readAt) s.scheduleReadAt = null;
     }
     if (s.calendarRoster && s.calendarRoster.period !== calendar) s.calendarRoster = null;
-    for (const [id, removed] of Object.entries(s.dismissedFree ?? {})) {
-      if (removed.at <= now - RECENT_MAX_AGE) delete s.dismissedFree[id];
+    for (const [key, retryAt] of Object.entries(s.archiveReviewAfter ?? {})) {
+      if (retryAt <= now) delete s.archiveReviewAfter[key];
     }
     for (const [id, removed] of Object.entries(s.inactiveRows ?? {})) {
       if (Math.max(removed.at, removed.rowAt) <= now - RECENT_MAX_AGE) delete s.inactiveRows[id];
     }
     for (const c of Object.values(s.chats)) {
       const lastActivity = Math.max(...[c.at, c.lastMessageAt, c.lastParticipantAt, c.lastStudentAt, c.lastReplyAt,
-        c.waitSince, c.binding?.replyAt, c.pinnedColleague?.replyAt].filter(Number.isFinite));
+        c.waitSince, c.binding?.replyAt, c.pinnedColleague?.replyAt, c.binding?.assignedAt, c.pinnedColleague?.assignedAt]
+        .filter(Number.isFinite));
       if (tooOld(lastActivity, now)) {
         delete s.chats[c.id];
         continue;
@@ -263,9 +267,11 @@
     if (!handoverAllowed(s, now)) s.handover = null;
     const releaseAt = transition ? s.period - 5 * MIN : now;
     for (const c of Object.values(s.chats)) {
+      if (isArchived(c)) continue;
       if (!c.binding && c.pinnedColleague) c.binding = { id: c.id, ...c.pinnedColleague };
       if (c.binding && reconcile) {
-        const name = s.roster.find(n => normal(n) === normal(c.binding.curator));
+        const name = c.binding.selfOwned ? configuredCurator(s) || s.curatorName
+          : s.roster.find(n => normal(n) === normal(c.binding.curator));
         if (name) {
           c.binding.curator = name;
           c.binding.period = s.period;
@@ -284,7 +290,8 @@
           c.serial++;
           if (c.transferReviewAt != null) enqueue(c, now, 'handover', true, true);
         }
-      } else if (!c.binding && c.pinned && c.transferAt == null && c.transferReviewAt == null && !c.undoAnchor && c.cachedPinReply) {
+      } else if (!c.binding && c.pinned && c.transferAt == null && c.transferReviewAt == null && !c.undoAnchor &&
+          !assignmentBlocksFree(c) && !c.assignment?.revoked && c.cachedPinReply) {
         const { curator, uncertain } = rosterMatch(c.cachedPinReply, s);
         if (curator && recentReply(c.cachedPinReply, now)) {
           bind(c, s, curator, c.cachedPinReply.at, now);
@@ -409,8 +416,12 @@
   function getChat(s, id) {
     return Object.hasOwn(s.chats, id) ? s.chats[id] : null;
   }
+  const isArchived = c => Boolean(c?.archiveId || c?.dismissedFree);
+  const assignmentBlocksFree = c => c.assignment?.self === false &&
+    (typeof c.assignment.name === 'string' || (c.assignment.name === undefined && c.assignment.revoked));
   function isFree(c, now) {
-    return c?.status === 'Свободен' && !c.binding && !c.pinnedColleague && !c.activityDirty &&
+    return c?.status === 'Свободен' && !isArchived(c) && !assignmentBlocksFree(c) &&
+      !c.binding && !c.pinnedColleague && !c.activityDirty &&
       Boolean(c.waitKey) && waitingSince(c, now) !== null && Number.isFinite(c.freeSince) && recent(c.lastMessageAt, now) &&
       (c.transferAt == null || c.transferConfirmed === true);
   }
@@ -422,8 +433,20 @@
     if (!isFree(c, now) || freeVersion(c) !== version) return false;
     s.dismissedFree ??= {};
     rememberRemoved(s.dismissedFree, c, c.lastMessageAt, c.lastMessageKey, c.lastCheckedMessageId);
+    s.dismissedFree[id].archivedAt = now;
     delete s.chats[id];
     return true;
+  }
+  function clearArchive(s, before = Infinity) {
+    const archive = s.dismissedFree ?? {};
+    for (const [id, marker] of Object.entries(archive)) {
+      const archivedAt = marker.archivedAt ?? marker.rowAt ?? marker.at;
+      if (!Number.isFinite(archivedAt) || archivedAt < before) delete archive[id];
+    }
+    for (const c of Object.values(s.chats)) {
+      if (isArchived(c) && !Object.hasOwn(archive, c.archiveId ?? c.id)) delete s.chats[c.id];
+    }
+    if (before === Infinity) s.archiveReviewAfter = {};
   }
   function rememberRemoved(markers, c, at, key, signal) {
     Object.defineProperty(markers, c.id, { enumerable: true, writable: true, configurable: true, value: {
@@ -434,6 +457,24 @@
   }
   function dismissal(s, id) {
     return Object.hasOwn(s.dismissedFree ?? {}, id) ? s.dismissedFree[id] : null;
+  }
+  function archivedRow(s, row, canonical) {
+    const archive = s.dismissedFree;
+    if (!archive) return null;
+    const exact = canonical || row.id;
+    if (Object.hasOwn(archive, exact)) return exact;
+    if (canonical) return null;
+    // A fallback name can point to more than one chat. Only the verified history
+    // can identify which archive entry applies to this particular row.
+    return Object.keys(archive).find(id => archive[id].aliases?.includes(row.id)) ?? null;
+  }
+  function reserveArchiveReview(s, archiveId, row, now) {
+    const reviews = s.archiveReviewAfter ??= {};
+    const candidate = JSON.stringify([archiveId, row.id, row.position, row.at, row.precision,
+      row.signal, row.unread === true, row.assignedToSelf]);
+    if (reviews[candidate] > now) return false;
+    reviews[candidate] = now + ARCHIVE_REVIEW_INTERVAL;
+    return true;
   }
   function observedMarker(markers, row, canonical) {
     if (!markers) return null;
@@ -446,9 +487,8 @@
   function mayHaveNewActivity(marker, row) {
     const unread = row.unread === true;
     const newlyUnread = unread && !marker.unread;
-    marker.unread = unread;
     const knownAt = Math.max(marker.at, marker.rowAt);
-    return row.at > knownAt || (row.at === knownAt && (newlyUnread ||
+    return row.at > knownAt || (latestPossibleAt(row) >= knownAt && (newlyUnread ||
       (row.signal != null && row.signal !== marker.signal && 'id:' + row.signal !== marker.key)));
   }
   const platformId = value => /^\d+__\d+__\d+$/u.test(value || '');
@@ -512,7 +552,7 @@
       const matches = rowIndex(s).get(id);
       if (matches?.length === 1) [c] = matches;
     }
-    if (!c?.visible) return null;
+    if (!c?.visible || isArchived(c)) return null;
     const rowKey = c.rowKey || c.id;
     const ambiguous = fallbackId(rowKey) && rowIndex(s).get(rowKey)?.length > 1;
     return { id: rowKey, identity: c.identity, ...(c.rowPosition ? { position: c.rowPosition } : {}),
@@ -523,14 +563,49 @@
     const floor = precision === 'day' ? Math.min(now, latestPossibleAt({ at, precision })) : at;
     return { at: floor, keys: null, signal };
   }
-  function observeAssignment(c, value, source) {
-    // Lists and conversation headers may expose different metadata. A missing
-    // badge only withdraws evidence from the surface that was just inspected.
-    c[source] = value === true;
-    if (value === false) c.rowAssignment = c.panelAssignment = false;
-    c.assignedToSelf = Boolean(c.rowAssignment || c.panelAssignment);
+  function assignmentName(data) {
+    if (data.assignee === null) return null;
+    if (typeof data.assignee !== 'string') return undefined;
+    const name = data.assignee.trim();
+    return name && name.length <= 180 ? name : undefined;
   }
-  function track(s, row, now, removed, startupCutoff) {
+  function observeAssignment(s, c, data, now) {
+    const self = data.assignedToSelf;
+    if (typeof self !== 'boolean') return false;
+    const previous = c.assignment;
+    const reportedName = assignmentName(data);
+    const name = self ? undefined : reportedName === undefined ? previous?.name : reportedName;
+    if (self === previous?.self && (name === previous.name || sameCurator(name, previous.name))) return false;
+    const binding = c.binding || c.pinnedColleague;
+    const wasPersonal = binding && (binding.selfOwned || sameCurator(binding.curator, configuredCurator(s) || s.curatorName));
+    const revoked = !self && (wasPersonal || c.assignedToSelf === true || previous?.revoked === true);
+    c.assignment = { self, name, at: now, revoked: Boolean(revoked), previousReplyKey: c.lastReplyKey ?? null };
+    c.assignedToSelf = self;
+    delete c.rowAssignment;
+    delete c.panelAssignment;
+    if (!self && binding && (wasPersonal || (name === null && Number.isFinite(binding.assignedAt)) ||
+        (typeof name === 'string' && !sameCurator(name, binding.curator)))) {
+      c.binding = c.pinnedColleague = c.cachedPinReply = null;
+      c.controlAt = c.pinDue = c.freeSince = null;
+      c.status = 'Ожидает проверки';
+      c.activityDirty = true;
+      clearTransfer(c);
+    }
+    return true;
+  }
+  function observeRowAssignment(s, c, row, now, verified) {
+    const previous = c.unverifiedAssignment;
+    delete c.unverifiedAssignment;
+    if (verified) return observeAssignment(s, c, row, now);
+    if (typeof row.assignedToSelf !== 'boolean') return false;
+    // Apply assignment metadata from a fallback row only after its history identifies the chat.
+    const assignee = assignmentName(row);
+    const current = c.assignment;
+    if (current?.self === row.assignedToSelf && (assignee === undefined || current.name === assignee)) return false;
+    c.unverifiedAssignment = { assignedToSelf: row.assignedToSelf, assignee };
+    return previous?.assignedToSelf !== row.assignedToSelf || previous?.assignee !== assignee;
+  }
+  function track(s, row, now, removed, startupCutoff, archiveId, archiveReview) {
     const arrived = row.precision !== 'day' && row.at >= minute(s.startedAt ?? now);
     const occurredSinceStart = Number.isFinite(s.startedAt) && (row.precision === 'exact'
       ? row.at >= s.startedAt : row.at > minute(s.startedAt));
@@ -538,15 +613,15 @@
       pinned: !!row.pinned, visible: true,
       binding: null, pinnedColleague: null, lastViewedAt: null, serial: removed ? removed.serial + 1 : 0, pending: null,
       checked: null, controlAt: null, pinDue: null, lastFree: null, status: '', reason: '',
-      cutoff: null,
+      cutoff: null, ...(archiveId ? { archiveId } : {}), ...(archiveReview ? { archiveReview } : {}),
       precision: row.precision ?? 'minute', identity: null, unread: row.unread === true };
-    if (c.pinned && removed) c.cutoff = { at: removed.at, keys: [removed.key], signal: removed.signal };
+    if (c.pinned && removed && !archiveReview) c.cutoff = { at: removed.at, keys: [removed.key], signal: removed.signal };
     else if (c.pinned && !c.unread && !occurredSinceStart && !(s.baseline && arrived)) {
       c.cutoff = cursor(row.at, row.signal ?? null, row.precision, now);
     }
-    observeAssignment(c, row.assignedToSelf, 'rowAssignment');
+    observeRowAssignment(s, c, row, now, !fallbackId(row.id));
     put(s, c);
-    admit(c, now, false, c.unread || arrived, startupCutoff);
+    admit(c, now, false, !archiveReview && (c.unread || arrived), startupCutoff);
     return c;
   }
   function observe(s, rows, now, observedAt = now, { partial = false, startupCutoff } = {}) {
@@ -567,21 +642,43 @@
       if (!row || typeof row.id !== 'string' || !row.id || !Number.isFinite(row.at) || row.at > now) continue;
       const identity = observationId(row);
       const canonical = identity && 'id:' + identity;
-      if (!identity && fallbackId(row.id) && namedNativeRows.has(row.id)) continue;
       const candidates = index.get(row.id) || [];
       const matching = identity ? candidates.filter(c => !c.identity || c.identity === identity) : candidates;
-      if (matching.length > 1 && !canonical) continue; // A name shared by two known IDs cannot identify a row.
+      const archiveId = archivedRow(s, row, canonical);
+      const archiveReview = Boolean(archiveId && !canonical && (row.id !== archiveId || fallbackId(row.id)));
+      if (!identity && fallbackId(row.id) && namedNativeRows.has(row.id) && !archiveReview) continue;
+      if (matching.length > 1 && !canonical && !archiveReview) continue;
       if (identity && matching.length === 1 && matching[0].id !== canonical) identify(s, matching[0], identity);
-      const prior = (canonical && getChat(s, canonical)) || matching[0];
-      const dismissed = prior ? null : observedMarker(s.dismissedFree, row, canonical);
+      const prior = archiveReview ? getChat(s, row.id) : (canonical && getChat(s, canonical)) || matching[0];
+      const archived = archiveId ? dismissal(s, archiveId) : null;
       const inactive = prior ? null : observedMarker(s.inactiveRows, row, canonical);
       const rowCutoff = startup && inCheckWindow(row, now, startupCutoff) ? startupCutoff : undefined;
       if (startup && !Number.isFinite(rowCutoff)) continue;
-      const newOrUnread = row.at >= sessionMinute || row.unread === true;
-      if (!prior && ((!newOrUnread && !Number.isFinite(rowCutoff)) || !inCheckWindow(row, now, rowCutoff) ||
-          (dismissed && !mayHaveNewActivity(dismissed, row)) || (inactive && !mayHaveNewActivity(inactive, row)))) continue;
-      let c = prior || track(s, { ...row, id: canonical || row.id }, now, inactive || dismissed, rowCutoff);
+      const newOrUnread = row.at >= sessionMinute || row.unread === true || row.assignedToSelf === true;
+      if (!prior && !inCheckWindow(row, now, rowCutoff)) continue;
+      if (archived) {
+        const newOwner = row.assignedToSelf === true && archived.assignedToSelf !== true;
+        const newActivity = mayHaveNewActivity(archived, row);
+        if (archiveReview) {
+          // Matching display fields can describe a replacement in the same virtual slot.
+          if (!prior && (!(newOwner || newActivity || (row.unread === true && inWindow(row, now))) ||
+              !reserveArchiveReview(s, archiveId, row, now))) continue;
+        } else {
+          archived.unread = row.unread === true;
+          if (typeof row.assignedToSelf === 'boolean') archived.assignedToSelf = row.assignedToSelf;
+          if (!prior && !newOwner && !newActivity) continue;
+        }
+      } else if (!prior) {
+        if (!newOrUnread && !Number.isFinite(rowCutoff)) continue;
+        if (inactive) {
+          const newActivity = mayHaveNewActivity(inactive, row);
+          inactive.unread = row.unread === true;
+          if (!newActivity) continue;
+        }
+      }
+      let c = prior || track(s, { ...row, id: canonical || row.id }, now, archived || inactive, rowCutoff, archiveId, archiveReview);
       if (identity) c = identify(s, c, identity);
+      if (archiveId) c.archiveId = archiveId;
       c.rowKey = row.id; // Navigation always uses the current document's row key.
       if (Number.isInteger(row.position) && row.position > 0) c.rowPosition = row.position;
       if (row.fallbackKey) c.fallbackKey = row.fallbackKey;
@@ -591,7 +688,8 @@
       c.title = row.title;
       // Upgrade records produced by the version that kept pinned ownership separately.
       if (!c.binding && c.pinnedColleague) c.binding = { id: c.id, ...c.pinnedColleague };
-      observeAssignment(c, row.assignedToSelf, 'rowAssignment');
+      const verifiedRow = canonical === c.id || (!fallbackId(row.id) && row.id === c.id);
+      const assignmentChanged = observeRowAssignment(s, c, row, now, verifiedRow);
       const unread = row.unread === true;
       const newlyUnread = unread && !c.unread;
       c.unread = unread;
@@ -612,20 +710,20 @@
         c.signal = signal;
         c.precision = row.precision ?? 'minute';
         c.activityDirty = true;
-        if ((startup || newOrUnread || c.binding || c.transferAt != null || c.transferReviewAt != null) &&
+        if ((startup || newOrUnread || archived || assignmentChanged || c.binding || c.transferAt != null || c.transferReviewAt != null) &&
             inCheckWindow(c, now, rowCutoff)) admit(c, now, true, true, rowCutoff);
         else { c.pending = null; c.serial++; }
       } else if (row.at === c.at && signal !== null && (c.signal === null || adoptedCheckedId)) {
         if (adoptedCheckedId) c.checked.signal = signal;
         c.signal = signal;
       }
-      if (newlyUnread && !changed) {
+      if ((newlyUnread || assignmentChanged) && !changed) {
         c.activityDirty = true;
-        admit(c, now, !c.pending, true);
+        admit(c, now, assignmentChanged || !c.pending, true);
       }
       const needsReview = !hasChecked(c) || (c.checked && !Object.hasOwn(c, 'waitSince'));
       if (Number.isFinite(rowCutoff) && (c.startupQueuedCutoff !== rowCutoff || changed || newlyUnread) &&
-          (!c.dismissedFree || changed || newlyUnread)) {
+          (!isArchived(c) || changed || newlyUnread || assignmentChanged)) {
         admit(c, now, false, unread, rowCutoff);
       } else if (!c.pending && needsReview && (c.binding || newOrUnread)) {
         admit(c, now, false, unread);
@@ -654,8 +752,15 @@
   function panelChanged(s, event, now) {
     advance(s, now);
     if (!s.enabled || !event || typeof event.signal !== 'string' || !event.signal.startsWith('panel:') ||
-        !event.identity || event.signal === event.previous) return false;
-    const c = getChat(s, 'id:' + event.identity) || getChat(s, event.id);
+        !platformId(event.identity) || event.signal === event.previous) return false;
+    const id = 'id:' + event.identity;
+    const c = getChat(s, id) || getChat(s, event.id);
+    if ((!c || isArchived(c)) && dismissal(s, id) && typeof event.row?.id === 'string' &&
+        typeof event.row.title === 'string' && event.row.at === event.at) {
+      const row = { ...event.row, identity: event.identity, signal: event.signal };
+      if (observationId(row) !== event.identity) return false;
+      return observe(s, [row], now, event.observedAt, { partial: true });
+    }
     if (!c || !c.visible || c.at !== event.at || c.identity !== event.identity || !hasChecked(c) || !inWindow(c, now)) return false;
     if (c.signal != null && (!String(c.signal).startsWith('panel:') || c.signal !== event.previous)) return false;
     c.signal = event.signal;
@@ -665,7 +770,9 @@
   }
 
   function deadline(s, c, now) {
-    if (!c.visible || ((!c.pinned || c.binding) && !s.roster) || !c.pending ||
+    const needsRoster = !isArchived(c) && !c.assignedToSelf && !c.unverifiedAssignment &&
+      !c.assignment?.revoked && !c.binding?.selfOwned && (!c.pinned || c.binding);
+    if (!c.visible || (!s.roster && needsRoster) || !c.pending ||
         !inCheckWindow(c, now) || !inCheckWindow(c, c.pending.due)) return Infinity;
     return c.pending.due;
   }
@@ -696,11 +803,12 @@
       position: best.rowPosition, waitKey: needsReplyAuthor ? undefined : best.waitKey, waitSince: best.waitSince,
       cursorSignal: best.cutoff?.signal, cursorKeys: best.cutoff?.keys,
       sinceAt: best.pinned ? best.cutoff?.at : undefined,
-      pinned: best.pinned, serial: best.serial, generation: s.generation, period: s.period };
+      pinned: best.pinned, ...(best.archiveReview ? { archiveReview: true } : {}),
+      serial: best.serial, generation: s.generation, period: s.period };
   }
   function valid(s, job, now) {
     advance(s, now);
-    if (!s.enabled || !job || s.generation !== job.generation || s.period !== job.period || (!job.pinned && !s.roster)) return null;
+    if (!s.enabled || !job || s.generation !== job.generation || s.period !== job.period) return null;
     const c = getChat(s, job.id);
     return c?.visible && c.serial === job.serial && c.pinned === job.pinned && c.at === job.at && c.signal === job.signal &&
       deadline(s, c, now) <= now ? c : null;
@@ -745,10 +853,11 @@
   const recentReply = (m, now) => m.at >= now - 2 * HOUR;
   function normalPinNotices(s, c) {
     const binding = c.binding || c.pinnedColleague;
-    return c.pinned && c.transferAt == null && (!binding || sameCurator(binding.curator, configuredCurator(s)));
+    return c.pinned && c.transferAt == null && ((!binding && !assignmentBlocksFree(c)) || binding?.selfOwned ||
+      sameCurator(binding?.curator, configuredCurator(s) || s.curatorName));
   }
   function canNotifyPinned(s, c) {
-    if (s.pinnedImmediate === false) return false;
+    if (s.pinnedImmediate === false || isArchived(c) || (!c.binding && assignmentBlocksFree(c))) return false;
     return s.mode === 'senior' ? c.pinned && c.transferAt == null && !c.muted : normalPinNotices(s, c);
   }
 
@@ -770,8 +879,9 @@
     c.transferAt = c.transferReviewAt = c.transferReplyKey = c.transferReplyAt = null;
     c.transferConfirmed = false;
   }
-  function bind(c, s, curator, replyAt, now) {
-    c.binding = { id: c.id, curator, replyAt, period: s.period, until: boundary(now, s) };
+  function bind(c, s, curator, replyAt, now, { selfOwned = false, assignedAt = null } = {}) {
+    c.binding = { id: c.id, curator, replyAt, period: s.period, until: boundary(now, s),
+      ...(selfOwned ? { selfOwned } : {}), ...(Number.isFinite(assignedAt) ? { assignedAt } : {}) };
     c.pinnedColleague = c.pinned ? c.binding : null;
     clearTransfer(c);
     c.freeSince = null;
@@ -837,11 +947,20 @@
     c.undoAnchor = null;
     return true;
   }
-  function actionableAfterDismissal(marker, last, messages, job) {
-    if (!asks(last) || last.at < marker.at || last.key === marker.key) return false;
-    if (last.at > marker.at) return true;
-    if (messages.slice(0, -1).some(message => message.key === marker.key)) return true;
-    return last.id != null && job.signal === last.id && last.id !== marker.signal;
+  function ownReplyAfterArchive(marker, reply, messages) {
+    if (reply?.role !== 'own' || reply.key === marker.key) return false;
+    const anchor = messages.findIndex(message => message.key === marker.key);
+    return anchor >= 0 ? messages.indexOf(reply) > anchor : reply.at > marker.at;
+  }
+  function keepArchived(s, archiveId, c, last) {
+    const previous = s.dismissedFree[archiveId];
+    rememberRemoved(s.dismissedFree, c, last.at, last.key, last.id);
+    const marker = s.dismissedFree[c.id];
+    marker.archivedAt = previous.archivedAt ?? previous.rowAt;
+    marker.assignedToSelf = previous.assignedToSelf;
+    marker.aliases = [...new Set([...(previous.aliases ?? []), ...marker.aliases])];
+    if (archiveId !== c.id) delete s.dismissedFree[archiveId];
+    delete s.chats[c.id];
   }
   function notice(c, kind, phase, at, key, now) {
     return { kind, phase, id: c.id, title: c.title, at, key, episode: c.waitKey,
@@ -860,7 +979,7 @@
   }
 
   function immediateSkipReason(s, c, last, pinMessages, now) {
-    if (c.dismissedFree) return 'chat_dismissed';
+    if (isArchived(c)) return 'chat_dismissed';
     if (!recent(last.at, now)) return 'last_message_too_old';
     if (c.transferAt != null) return 'handover_summary';
     if (isFree(c, now) && c.freeNotifiedEpisode === c.waitKey) return 'episode_already_notified';
@@ -936,6 +1055,10 @@
         String(job.signal) !== String(last.id)) {
       return fail('last_message_id_mismatch', 'Идентификатор последнего сообщения ещё не совпал со списком.');
     }
+    const beforeIdentify = c;
+    const pending = c.pending;
+    const rowAssignment = c.unverifiedAssignment ?? (c.rowAssignment === true ? { assignedToSelf: true } : null);
+    const suspectedArchive = c.archiveId ?? (c.dismissedFree ? c.id : null);
     if (h.identity) {
       c = identify(s, c, h.identity);
       if (c.identity == null) c.identity = h.identity;
@@ -943,7 +1066,29 @@
         check.chatId = c.id;
         if (c.id === 'id:' + h.identity) check.verifiedRowKey = job.rowKey;
       }
-      if (!c.pending) return skip('job_stale');
+    }
+    const archiveId = dismissal(s, c.id) ? c.id : null;
+    delete c.archiveReview;
+    if (archiveId) c.archiveId = archiveId;
+    else {
+      delete c.archiveId;
+      delete c.dismissedFree;
+      if (suspectedArchive && c === beforeIdentify) c.cutoff = null;
+    }
+    const assignmentData = typeof h.assignedToSelf === 'boolean' ? h : rowAssignment;
+    const assignmentChanged = assignmentData && observeAssignment(s, c, assignmentData, now);
+    delete c.unverifiedAssignment;
+    if (!c.pending) {
+      if (!assignmentChanged || c.at > job.at) return skip('job_stale');
+      c.pending = pending;
+    }
+    const assignment = c.assignment;
+    const ownReplyAllowed = assignment?.self !== false || assignment.name === null;
+    const archiveReply = archiveId && ownReplyAllowed ? list.findLast(isReply) : null;
+    const ownReplySinceArchive = archiveId && ownReplyAfterArchive(s.dismissedFree[archiveId], archiveReply, list);
+    if (archiveId && !c.assignedToSelf && !ownReplySinceArchive) {
+      keepArchived(s, archiveId, c, last);
+      return skip('chat_dismissed');
     }
     const participant = list.findLast(message => message.role === 'student' || isReply(message));
     if (participant && (!Number.isFinite(c.lastParticipantAt) || participant.at > c.lastParticipantAt)) {
@@ -959,7 +1104,11 @@
     }
     if (student && !tooOld(student.at, now) && Object.hasOwn(s.inactiveRows ?? {}, c.id)) delete s.inactiveRows[c.id];
     const facts = historyFacts(c, h, list, now);
-    const pinMessages = newPinnedMessages(c, h, list);
+    let pinMessages = [];
+    if (!archiveId) pinMessages = newPinnedMessages(c, h, list);
+    else if (ownReplySinceArchive) {
+      pinMessages = list.slice(list.indexOf(archiveReply) + 1).filter(message => message.role === 'student');
+    }
     const failure = facts.reason ? facts : pinMessages.reason ? pinMessages : null;
     if (failure) return fail(failure.reasonCode, failure.reason);
     const { reply, wait, lastReplyAt, lastReplyKey } = facts;
@@ -971,7 +1120,21 @@
     if (c.pending.reason === 'off-duty-review' && !reply && h.startReached !== true) {
       return fail('curator_reply_unconfirmed', 'Не подтверждён автор последнего ответа куратора.');
     }
-    const { curator, uncertain, offDuty } = rosterMatch(reply, s);
+    const freshReply = !assignment?.revoked || (reply && reply.key !== assignment.previousReplyKey &&
+      latestPossibleAt(reply) >= assignment.at);
+    const own = c.assignedToSelf || ownReplySinceArchive ||
+      (reply?.role === 'own' && ownReplyAllowed && freshReply && recentReply(reply, now));
+    const assignmentElsewhere = assignmentBlocksFree(c);
+    const reportedOwner = assignmentElsewhere && assignment.name
+      ? nameMatch(assignment.name, knownCurators(s)).name : null;
+    const matchingReplyOwner = !assignmentElsewhere || (reply?.role === 'staff' &&
+      (!assignment.name || sameCurator(reply.author, assignment.name)));
+    const rosterReply = freshReply && matchingReplyOwner ? reply : null;
+    const { curator, uncertain, offDuty } = own ? { curator: configuredCurator(s) || s.curatorName }
+      : reportedOwner ? { curator: reportedOwner } : rosterMatch(rosterReply, s);
+    const hasExplicitOwner = c.assignedToSelf || Boolean(reportedOwner);
+    const selfOwned = own && (c.assignedToSelf || c.binding?.selfOwned ||
+      !s.roster?.some(name => sameCurator(name, curator)));
     const transferAt = c.transferAt ?? c.transferReviewAt;
     if (uncertain && (recentReply(reply, now) || c.binding || transferAt != null)) {
       const notices = fail('curator_ambiguous', 'Не удалось однозначно сопоставить куратора с расписанием.');
@@ -986,9 +1149,11 @@
       return notices;
     }
     const take = canRebind(c, list);
-    const removed = dismissal(s, c.id);
-    c.dismissedFree = Boolean(removed && !actionableAfterDismissal(removed, last, list, job));
-    if (removed && !c.dismissedFree) delete s.dismissedFree[c.id];
+    if (archiveId) {
+      delete s.dismissedFree[archiveId];
+      delete c.archiveId;
+      delete c.dismissedFree;
+    }
     const previousReplyKey = c.lastReplyKey;
     const keepFree = c.status === 'Свободен' && wait && c.waitKey === wait.key && previousReplyKey === lastReplyKey;
     const previousBinding = c.binding;
@@ -1000,7 +1165,6 @@
         list.findIndex(m => m.key === c.transferReplyKey) >= 0);
     const transferWaiting = transferAt != null && !positiveReply && Boolean(wait) && (asks(last) || keepFree);
     c.lastViewedAt = now;
-    observeAssignment(c, h.assignedToSelf, 'panelAssignment');
     c.lastMessageAt = last.at;
     c.lastMessageKey = last.key;
     c.lastReplyAt = lastReplyAt;
@@ -1018,14 +1182,17 @@
     c.pending = c.controlAt = c.pinDue = null;
     c.serial++;
 
-    if (take && curator && (transferAt == null || positiveReply) && (recentReply(reply, now) || continuingBinding || positiveReply)) {
-      bind(c, s, curator, reply.at, now);
+    if (take && curator && (transferAt == null || positiveReply || hasExplicitOwner) &&
+        (hasExplicitOwner || own || (rosterReply && recentReply(rosterReply, now)) || continuingBinding || positiveReply)) {
+      const replyAt = reply && (!hasExplicitOwner || sameCurator(reply.author, curator) || (own && reply.role === 'own'))
+        ? reply.at : null;
+      bind(c, s, curator, replyAt, now, { selfOwned, assignedAt: hasExplicitOwner ? assignment?.at ?? now : null });
     } else if (take && continuingBinding) {
       c.status = 'Занят';
     } else {
       c.binding = c.pinnedColleague = null;
-      const waiting = asks(last) && wait && s.roster;
-      if (!c.dismissedFree && take && transferWaiting) {
+      const waiting = !assignmentElsewhere && asks(last) && wait && s.roster;
+      if (take && transferWaiting && !assignmentElsewhere) {
         c.transferAt = transferAt;
         c.transferReviewAt = null;
         c.transferConfirmed = true;
@@ -1035,7 +1202,7 @@
         if (handoverAllowed(s, now) && (!s.handover || s.handover.period < period)) {
           s.handover = { period, at: transferAt, noticed: false, repeatedAt: null };
         }
-      } else if (!c.dismissedFree && take && (keepFree ||
+      } else if (take && !assignmentElsewhere && (keepFree ||
           (waiting && (offDuty || lastReplyAt == null || lastReplyAt < now - 2 * HOUR)))) {
         clearTransfer(c);
         c.status = 'Свободен';
@@ -1043,13 +1210,12 @@
       } else {
         clearTransfer(c);
         c.freeSince = null;
-        if (c.dismissedFree) c.status = 'Убрано';
-        else if (!take) c.status = 'Привязка снята';
+        if (!take) c.status = 'Привязка снята';
         else if (isReply(last)) c.status = 'Последним ответил куратор';
-        else if (waiting) c.status = 'Ожидает проверки';
+        else if (assignmentElsewhere || waiting) c.status = 'Ожидает проверки';
         else if (asks(last) && wait && !s.roster) c.status = 'Ожидает расписания';
         else c.status = c.pinned ? 'Закреплённый' : 'Ответ не требуется';
-        if (!c.dismissedFree && take && waiting) enqueue(c, lastReplyAt + 2 * HOUR + 1, 'age');
+        if (take && waiting) enqueue(c, lastReplyAt + 2 * HOUR + 1, 'age');
       }
     }
     // A minute-only row may keep the same timestamp for a later message. Verify once
@@ -1059,7 +1225,7 @@
         (!c.pending || afterMinute < c.pending.due)) {
       enqueue(c, afterMinute, 'minute', true);
     }
-    const result = !c.dismissedFree && canNotifyPinned(s, c)
+    const result = canNotifyPinned(s, c)
       ? pinMessages.filter(m => recent(m.at, now)).map(m => notice(c, 'pinned', 'now', m.at, m.key, now)) : [];
     if (needsInitialFreeNotice(c, now)) {
       // The same confirmation can establish a free chat and a new pinned message.
@@ -1077,7 +1243,7 @@
   }
 
   function policy(s, c, now) {
-    if (c.transferAt != null || c.activityDirty || c.dismissedFree || !c.waitKey || waitingSince(c, now) === null ||
+    if (c.transferAt != null || c.activityDirty || isArchived(c) || !c.waitKey || waitingSince(c, now) === null ||
         !recent(c.lastMessageAt, now) || needsInitialFreeNotice(c, now)) return null;
     if (s.mode === 'senior') {
       if (c.binding && !c.muted) return { kind: 'senior', first: 6, every: 2 };
@@ -1146,8 +1312,9 @@
       return transfers(s, now).length ? '' : 'handover_empty';
     }
     const c = getChat(s, n.id);
+    if (dismissal(s, n.id) || isArchived(c)) return 'chat_dismissed';
     if (!c) return 'chat_unavailable';
-    if (c.dismissedFree) return 'chat_dismissed';
+    if (n.curator && !sameCurator(n.curator, c.binding?.curator)) return 'curator_changed';
     const recheckingFreshRow = n.phase === 'reminder' && c.activityDirty && c.pending && recent(c.at, now);
     if (!recent(c.lastMessageAt, now) && !recheckingFreshRow) return 'last_message_too_old';
     if (n.phase === 'now' && n.kind === 'pinned') {
@@ -1172,7 +1339,7 @@
   }
   function noticeNeedsRecheck(s, n, now) {
     const c = getChat(s, n.id);
-    if (!c?.activityDirty || !c.pending || c.dismissedFree || c.transferAt != null ||
+    if (!c?.activityDirty || !c.pending || isArchived(c) || c.transferAt != null ||
         c.waitKey !== n.episode || waitingSince(c, now) === null || !inWindow(c, now)) return false;
     if (n.phase === 'reminder') return true;
     return n.kind === 'free' && n.phase === 'now' && c.status === 'Свободен' && !c.binding && !c.pinnedColleague;
@@ -1222,7 +1389,7 @@
     boundary, prefetchTime, scheduleTarget, installRoster, curatorDuty,
     observe, reconcileRows, panelChanged, earliest, next, defer, apply, navigation,
     setMode, setPinnedInstant, dueNotices, nextNoticeAt, noticeEligible, noticeIneligibleReason, noticeNeedsRecheck, noticeDelivered,
-    setChatMute, unbind, isFree, freeVersion, dismissFree,
+    setChatMute, unbind, isFree, freeVersion, dismissFree, isArchived, clearArchive,
     waitingSince, isRecentChat: inWindow, isCheckableChat: inCheckWindow, isStartupActivity };
   globalThis.ChatEngine = api;
   if (typeof module !== 'undefined') module.exports = api;

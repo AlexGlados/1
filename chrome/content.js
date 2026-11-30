@@ -132,12 +132,13 @@
     const fallbackConflicts = new Set(ambiguousFallbacks.keys());
     const snapshot = { ready, observedAt, partial: true, layout, ordered, ambiguousFallbacks, fallbackConflicts,
       unrecognized: rows.filter(row => !Number.isFinite(row.at)).map(row => row.key),
-      rows: ready ? parsed.map(({ key, label, fallbackKey, at, precision, timeParse, pinned, signal, assignedToSelf, unread, position }) => ({
+      rows: ready ? parsed.map(({ key, label, fallbackKey, at, precision, timeParse, pinned, signal, assignedToSelf, assignee, unread, position }) => ({
       id: key, title: label, at, precision, pinned, ...(signal ? { signal } : {}),
       ...(timeParse ? { timeParse } : {}),
       ...(fallbackKey ? { fallbackKey } : {}), ...(selectedId && selected.key === key ? { identity: selectedId } : {}),
       ...(Number.isSafeInteger(position) ? { position } : {}), ...(typeof unread === 'boolean' ? { unread } : {}),
       ...(typeof assignedToSelf === 'boolean' ? { assignedToSelf } : {}),
+      ...(assignee !== undefined ? { assignee } : {}),
     })) : [] };
     if (ready) {
       const keys = new Set();
@@ -1078,6 +1079,9 @@
       minuteWatch = null;
       clearTimeout(minuteCheck);
       void send({ type: 'monitor:panel-change', session, id: job.id || row.key, identity, at: row.at,
+        observedAt: Date.now(), row: { id: current.key, title: current.label, at: current.at, precision: current.precision,
+          position: current.position, pinned: current.pinned, unread: current.unread,
+          assignedToSelf: current.assignedToSelf, assignee: current.assignee },
         previous: job.signal ?? null, signal: 'panel:' + after.at(-1) });
     };
     minuteWatch = { root: document.getElementById('scroll'), check };
@@ -1113,7 +1117,14 @@
     activeRead = controller;
     try {
       const search = {};
+      const root = dom.getVirtualList?.();
+      const reviewPosition = job.archiveReview && root && Number.isSafeInteger(job.position) ? job.position : null;
+      if (reviewPosition !== null) await showPosition(root, reviewPosition, controller.signal, allowed);
       const visible = lookup(rowKey);
+      if (reviewPosition !== null && (visible?.position !== reviewPosition || visible.at !== job.at ||
+          (visible.signal ?? null) !== (job.signal ?? null))) {
+        return fail('row_range_unavailable', 'Позиция или активность одноимённой строки изменилась.', !allowed());
+      }
       const row = visible && Number.isFinite(visible.at) && latestPossibleAt(visible) >= minActivityAt
         ? visible : await seekRow(rowKey, job.position, controller.signal, allowed,
           Math.min(expiresAt - 750, Date.now() + 10_000), minActivityAt, search);
@@ -1158,6 +1169,7 @@
       if (messages.at(-1).at >= minActivityAt) watchMinute(latestRow || row, latest.id, job, messages);
       return { id, ready: true, identity: latest.id, startReached: latest.historyComplete,
         ...(typeof latest.assignedToSelf === 'boolean' ? { assignedToSelf: latest.assignedToSelf } : {}),
+        ...(latest.assignee !== undefined ? { assignee: latest.assignee } : {}),
         complete: coveredEpisode(latest), sinceCovered: coveredPin(latest), messages, timeDiagnostics };
     } finally {
       if (activeRead === controller) {
